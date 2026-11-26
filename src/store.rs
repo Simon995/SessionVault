@@ -790,17 +790,14 @@ pub struct SnapshotSyncStats {
     pub appended: u64,
 }
 
-// Sample this many index entries at a time. If that batch averages enough
-// entries per root to favor seeking, seek for one batch of roots before taking
-// the next sample. No global cardinality cutoff or second walk is needed.
-const PROJECT_ROOT_BATCH: usize = 256;
-const PROJECT_ROOT_MIN_REPEATS_FOR_SEEK: usize = 8;
+// Read this many adjacent index entries per page, then seek past the last key
+// (including any duplicates beyond the page). Sparse pages amortize a seek
+// over many distinct roots; dense pages bound the duplicate work per root.
+const PROJECT_ROOT_BATCH: usize = 64;
 
 // Pin main's schema in the same read snapshot as the event query. INDEXED BY
 // alone does not ensure a range seek: a partial index can be unusable and an
-// index with the wrong leading key or collation can scan on every recursion.
-// A UTF-8 database also lets us round-trip each raw TEXT key without encoding
-// conversion, including malformed keys we skip in the result.
+// index with the wrong leading key or collation can scan on every page.
 const PROJECT_ROOT_SEEK_INDEX_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1 FROM main.sqlite_schema AS s
@@ -809,27 +806,15 @@ SELECT EXISTS (
     WHERE s.type = 'index' AND s.tbl_name = 'raw_events' AND s.name = 'idx_raw_events_project'
       AND i.partial = 0 AND k.seqno = 0 AND k."key" = 1 AND k.desc = 0
       AND k.name = 'project_root' AND k.coll = 'BINARY' COLLATE NOCASE
-      AND (SELECT encoding FROM pragma_encoding) = 'UTF-8'
 )
 "#;
+const PROJECT_ROOT_ENCODING_SQL: &str = "PRAGMA main.encoding";
 
 const PROJECT_ROOT_SCAN_BATCH_SQL: &str = r#"
 SELECT project_root FROM main.raw_events INDEXED BY idx_raw_events_project
 WHERE project_root > ?1 ORDER BY project_root LIMIT ?2
 "#;
 
-// Seek to the next greater value instead of visiting each event's index entry.
-const DISTINCT_PROJECT_ROOTS_SQL: &str = r#"
-WITH RECURSIVE roots(project_root) AS (
-    SELECT MIN(project_root) FROM main.raw_events INDEXED BY idx_raw_events_project WHERE project_root > ?1
-    UNION ALL
-    SELECT (SELECT MIN(e.project_root) FROM main.raw_events e INDEXED BY idx_raw_events_project
-            WHERE e.project_root > roots.project_root)
-    FROM roots WHERE roots.project_root IS NOT NULL
-    LIMIT ?2
-)
-SELECT project_root FROM roots WHERE project_root IS NOT NULL
-"#;
 const DISTINCT_PROJECT_ROOTS_FALLBACK_SQL: &str =
     "SELECT DISTINCT project_root FROM raw_events WHERE project_root IS NOT NULL AND project_root <> ''";
 
@@ -2855,9 +2840,8 @@ impl TotalStore {
         // UTF-8 TEXT key or a BLOB still advances the exclusive lower bound.
         let mut key = Vec::new();
         let mut key_is_blob = false;
-        let mut read_batch = |stmt: &mut rusqlite::Statement<'_>,
-                              roots: &mut Vec<String>|
-         -> rusqlite::Result<(usize, usize)> {
+        let mut stmt = tx.prepare_cached(PROJECT_ROOT_SCAN_BATCH_SQL)?;
+        loop {
             let lower = if key_is_blob {
                 ValueRef::Blob(&key)
             } else {
@@ -2868,7 +2852,6 @@ impl TotalStore {
                 PROJECT_ROOT_BATCH
             ])?;
             let mut visited = 0;
-            let mut distinct = 0;
             while let Some(row) = rows.next()? {
                 visited += 1;
                 let (bytes, is_blob) = match row.get_ref(0)? {
@@ -2885,7 +2868,6 @@ impl TotalStore {
                 if is_blob == key_is_blob && bytes == key {
                     continue;
                 }
-                distinct += 1;
                 key.clear();
                 key.extend_from_slice(bytes);
                 key_is_blob = is_blob;
@@ -2895,20 +2877,7 @@ impl TotalStore {
                     }
                 }
             }
-            Ok((visited, distinct))
-        };
-        let mut scan = tx.prepare_cached(PROJECT_ROOT_SCAN_BATCH_SQL)?;
-        let mut seek = tx.prepare_cached(DISTINCT_PROJECT_ROOTS_SQL)?;
-        loop {
-            let (visited, distinct) = read_batch(&mut scan, &mut roots)?;
             if visited < PROJECT_ROOT_BATCH {
-                return Ok(roots);
-            }
-            // A dense sample earns only one seek batch: a dense prefix can be
-            // followed by a sparse suffix, and a sparse prefix by a dense one.
-            if visited >= distinct * PROJECT_ROOT_MIN_REPEATS_FOR_SEEK
-                && read_batch(&mut seek, &mut roots)?.0 < PROJECT_ROOT_BATCH
-            {
                 return Ok(roots);
             }
         }
@@ -2946,7 +2915,7 @@ impl TotalStore {
         }
         // SAFETY: On success the non-null strings are owned by SQLite and
         // remain valid until the next SQLite API call on this connection.
-        Ok(unsafe {
+        let column_matches = unsafe {
             !declared.is_null()
                 && !collation.is_null()
                 && std::ffi::CStr::from_ptr(declared)
@@ -2955,7 +2924,16 @@ impl TotalStore {
                 && std::ffi::CStr::from_ptr(collation)
                     .to_bytes()
                     .eq_ignore_ascii_case(b"BINARY")
-        })
+        };
+        if !column_matches {
+            return Ok(false);
+        }
+        // UTF-8 lets us bind raw TEXT keys without encoding conversion. The
+        // direct PRAGMA also avoids resolving a user table named pragma_encoding.
+        let encoding: String = tx
+            .prepare_cached(PROJECT_ROOT_ENCODING_SQL)?
+            .query_row([], |row| row.get(0))?;
+        Ok(encoding == "UTF-8")
     }
 
     /// 记下一次「没探到根」的结果（`none` = 确认没有，`unreachable` = 没问成）。
@@ -8733,9 +8711,9 @@ mod tests {
                 "ssh:example:/repo"
             ]
         );
-        let [selector, batch, seek, fallback] = project_root_vm_steps(&conn);
-        assert!(selector > 0 && batch > 0 && seek > 0 && fallback == 0);
-        let steps = selector + batch + seek + fallback;
+        let [selector, encoding, batch, fallback] = project_root_vm_steps(&conn);
+        assert!(selector > 0 && encoding > 0 && batch > 0 && fallback == 0);
+        let steps = selector + encoding + batch + fallback;
         assert!(
             steps * 4 < old.get_status(StatementStatus::VmStep),
             "root enumeration must skip repeated index values (VM steps: {steps})"
@@ -8744,8 +8722,8 @@ mod tests {
 
     const PROJECT_ROOT_TEST_STATEMENTS: [&str; 4] = [
         PROJECT_ROOT_SEEK_INDEX_SQL,
+        PROJECT_ROOT_ENCODING_SQL,
         PROJECT_ROOT_SCAN_BATCH_SQL,
-        DISTINCT_PROJECT_ROOTS_SQL,
         DISTINCT_PROJECT_ROOTS_FALLBACK_SQL,
     ];
 
@@ -8914,6 +8892,66 @@ mod tests {
     }
 
     #[test]
+    fn distinct_project_roots_does_not_predict_density_from_the_previous_page() {
+        use rusqlite::StatementStatus;
+
+        // Each dense run is followed immediately by equally many unique keys.
+        // Use the old page width so the former heuristic repeatedly chose wrong.
+        let width = 256;
+        let groups = 200;
+        let events = groups * width * 2;
+        let store = TotalStore::open_in_memory().unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            seed_distinct_project_roots(&conn, events);
+            conn.execute(
+                "UPDATE raw_events SET project_root = printf('/%05d/%05d',
+                    (seq - 1) / (?1 * 2), max(0, (seq - 1) % (?1 * 2) - ?1 + 1))",
+                [width],
+            )
+            .unwrap();
+        }
+        let actual = store.distinct_project_roots();
+        let conn = store.conn.lock().unwrap();
+        let mut old = conn.prepare(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap();
+        let mut expected: Vec<String> = old
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), groups * (width + 1));
+        let work: i32 = project_root_vm_steps(&conn).into_iter().sum();
+        let baseline = old.get_status(StatementStatus::VmStep);
+        eprintln!("{events} alternating-density events: current={work}, original scan={baseline} VM steps");
+        assert!(
+            work > 0 && work < baseline,
+            "work={work}, baseline={baseline}"
+        );
+    }
+
+    #[test]
+    fn distinct_project_roots_ignores_a_user_table_named_pragma_encoding() {
+        let store = TotalStore::open_in_memory().unwrap();
+        let mut expected = {
+            seed_project_roots(&store.conn.lock().unwrap());
+            store.distinct_project_roots()
+        };
+        assert_eq!(expected.len(), 6);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE main.pragma_encoding(note TEXT)")
+            .unwrap();
+        let mut actual = store.distinct_project_roots();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn distinct_project_roots_skip_duplicates_on_both_sides_of_the_old_cutoff() {
         use rusqlite::StatementStatus;
 
@@ -8941,9 +8979,9 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(actual.len(), cardinality);
             let old = baseline.get_status(StatementStatus::VmStep);
-            let [selector, batch, seek, fallback] = project_root_vm_steps(&conn);
-            assert!(selector > 0 && batch > 0 && seek > 0 && fallback == 0);
-            let work = selector + batch + seek + fallback;
+            let [selector, encoding, batch, fallback] = project_root_vm_steps(&conn);
+            assert!(selector > 0 && encoding > 0 && batch > 0 && fallback == 0);
+            let work = selector + encoding + batch + fallback;
             eprintln!("{total} events / {cardinality} roots: current={work}, original scan={old} VM steps");
             assert!(
                 work * 10 < old,
@@ -9040,9 +9078,9 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 10_000);
-        let [selector, batch, seek, fallback] = project_root_vm_steps(&conn);
-        assert!(selector > 0 && batch > 0 && seek == 0 && fallback == 0);
-        let work = selector + batch + seek + fallback;
+        let [selector, encoding, batch, fallback] = project_root_vm_steps(&conn);
+        assert!(selector > 0 && encoding > 0 && batch > 0 && fallback == 0);
+        let work = selector + encoding + batch + fallback;
         eprintln!("10,000 distinct roots: current={work}, original scan={old_steps} VM steps");
         assert!(work * 4 < old_steps * 5);
     }
@@ -9073,8 +9111,8 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), PROJECT_ROOT_BATCH * 3 + 2);
-        let [selector, batch, seek, fallback] = project_root_vm_steps(&conn);
-        assert!(selector > 0 && batch > 0 && seek > 0 && fallback == 0);
+        let [selector, encoding, batch, fallback] = project_root_vm_steps(&conn);
+        assert!(selector > 0 && encoding > 0 && batch > 0 && fallback == 0);
     }
 
     #[test]
@@ -9109,8 +9147,8 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(actual, expected);
             assert_eq!(actual.len(), count - usize::from(malformed));
-            let [selector, batch, seek, fallback] = project_root_vm_steps(&conn);
-            assert!(selector > 0 && batch > 0 && seek == 0 && fallback == 0);
+            let [selector, encoding, batch, fallback] = project_root_vm_steps(&conn);
+            assert!(selector > 0 && encoding > 0 && batch > 0 && fallback == 0);
         }
     }
 
