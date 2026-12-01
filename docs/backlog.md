@@ -1,19 +1,21 @@
 # 待做清单
 
-> 最后整理：2026-11-26。这里只维护当前任务、依赖和执行顺序；A–H 是稳定分类，不表示优先级。**[人]** 表示人的决定，**[本仓]** 表示本仓工作，**[等]** 表示外部条件。
+> 最后整理：2026-12-01。这里只维护当前任务、依赖和执行顺序；A–H 是稳定分类，不表示优先级。**[人]** 表示人的决定，**[本仓]** 表示本仓工作，**[等]** 表示外部条件。
 > 历史实测和已完成细节见 [2026-11-11 快照](backlog-history-20261111.md) 与各专题文档。未被新决定取代的约束继续有效。
 
-## 当前状态（2026-11-26 核）
+## 当前状态（2026-12-01 核）
 
-- **主线源码**：Windows Antigravity CLI 只读首版已在 `0cecdbfda52d` 实现，契约与四类消费影响见 [antigravity-cli.md](antigravity-cli.md)；Remote SSH 归属已在 `8602d5128796` 实现，验收见 [归属契约](remote-ssh-attribution.md)。WSL 单桥读取、调用级诊断、DSH rc.2 来源侧接线、实验判据加固与 WSL 身份批探测的提交见 B 节。
+- **主线源码**：`main` 与 `origin/main` 为 `1abbb82`。Windows Antigravity CLI 只读首版已在 `0cecdbfda52d` 实现，契约与四类消费影响见 [antigravity-cli.md](antigravity-cli.md)；Remote SSH 归属已在 `8602d5128796` 实现，验收见 [归属契约](remote-ssh-attribution.md)。WSL 单桥读取、调用级诊断、DSH rc.2 来源侧接线、实验判据加固与 WSL 身份批探测的提交见 B 节。
+- **开放 PR**：[PR #3](https://github.com/Simon995/SessionVault/pull/3)（`perf/distinct-project-roots`，`6f0d849`）仍未合并。三轮隔离复审后，本地隔离修复分支已覆盖缺索引/不兼容索引回退、同读事务快照、部分结果保留、排序规则一致及自适应跳重，但第三轮复审仍有 3 项确认边界和 1 处文档复现命令待修，暂不合入。
 - **独立 CLI**：GitHub [最新正式 Release](https://github.com/Simon995/SessionVault/releases/tag/v2026.11.11.1) 仍为 `v2026.11.11.1`；远端 tag 解引用为 `b9339c3`，本机约定安装入口的 `--version` 同样指向 `b9339c3`。不把 main 上的后续源码算进该版。
-- **消费验收**：依赖指针提交、构建、安装后正在运行的版本、真实来源或自然首轮验收分别确认。本仓没有可据以关闭 Remote SSH 存量订正、WSL 完整首轮复验或 DSH 真实联合验收的记录；消费方的内部进展在各自仓库维护。
+- **消费验收**：依赖指针提交、构建、安装后正在运行的版本、真实来源或自然首轮验收分别确认。本仓已与写入方对齐 Remote SSH 副本正常刷新验收口径（活动 SSH、缺源归档与同名本机/WSL 对照在同一正常刷新内双库对账，以及无变化复跑零重复），目前尚无关闭 Remote SSH 存量订正、WSL 完整首轮复验或 DSH 真实联合验收的记录；项目根枚举优化不替代存量订正验收。消费方的内部进展在各自仓库维护。
 
 ## 执行顺序
 
 | 顺序 / 触发条件 | 任务 | 完成判据与责任 |
 | --- | --- | --- |
-| **下一步 · [等消费方]** | C：验收 Remote SSH 存量订正 | 依据[四类消费影响](remote-ssh-attribution.md#四类消费影响)适配依赖。先在隔离来源或副本核实历史 SSH 行订正与同名本机根隔离，再按授权决定真库操作。 |
+| **当前进行中 · [本仓]** | C：收口历史项目根枚举（[PR #3](https://github.com/Simon995/SessionVault/pull/3)） | 在隔离分支修完第三轮复审确认的 3 项边界（直接 `PRAGMA` 避免同名普通表遮蔽、取消仅凭 `sqlite_stat1` 存在行放弃跳重、`COLLATE` 大小写不敏感）与无 `--locked` 复现命令，补偏斜分布回归并过双平台门后，再请人审定是否合入。 |
+| **下一步 · [等消费方]** | C：验收 Remote SSH 存量订正 | 依据[四类消费影响](remote-ssh-attribution.md#四类消费影响)适配并核实实际运行构建。在固定副本走同一正常刷新入口核对活动 SSH、缺源归档与同名本机/WSL 对照，及无变化复跑幂等；未覆盖、读失败或水位不明仍列欠账，不算通过。再按授权决定真库操作。 |
 | 有目标运行构建和日志窗口 · [等消费方] | C / F：WSL 刷新完整首轮复验 | 核运行提交与 `sv-scan` / `sv-wsl` 实际输出，保留预算不足、积压和失败窗口；按[性能验收口径](refresh-performance.md#自然刷新验收口径)核阶段完整度与双确认。上一窗口曾有范围读取非零退出，后来自然恢复，不改判为通过。 |
 | 首轮证据表明确有成本 · [本仓] | C / F：评估冷 `.zst` 的跨端求长 | 新进程的长度缓存为空。先以 `compressed length/read/decode` 分开量出实际读与解码开销，确认是剩余瓶颈再另做合成 A/B；不凭 `bytes_read=0` 判定没读，也不把合成收益外推整轮。 |
 | 需要交付对应平台或旧版本 · [本仓] | H：rc.2 剩余来源兼容矩阵 | `a1435f5` 的 Windows 隔离矩阵已完成；Linux 完整矩阵及旧 SDK 完整运行矩阵在对应交付要求明确后补齐。不能以本仓 Rust 测试或 Unix 进程组单项核验替代，见[候选验证](dsh-rc2-source-qualification.md)。 |
@@ -28,6 +30,7 @@
 - `v2026.11.11.1` 已包含 H.1–H.4 准入、来源与用量保真、G.1–G.3 有效视图 / 分页核查 / 压缩件早停，以及 `stores` / `pull` 窄查询。契约正文见 [INGEST_KERNEL.md](INGEST_KERNEL.md)、[扫描状态模型](scan-state-model.md) 和 [DSH 读取状态设计](dsh-read-state-design.md) §14–§15。
 - 旧读者可以结构读取新事件，但不输出未知的 `usage_evidence`；旧整代重写器会丢失新证据。相关本机写者升级已经验收，这条有限兼容限制仍需保留。
 - 已推送至 `55d1daa` 的这批改动不改 CLI 参数 / JSON 形状、既有 Rust 公开签名或结构体字段、schema、discover 描述符与 `SourceMode`（`wsl` 模块纯新增公开批探测项）。DSH 安装接受值增加显式 rc.2，诊断中的版本值改为实际安装版本；默认版本仍为 rc.1。共享安装脚本嵌入 Rust binary，必须重新构建才能生效。各方自己更新子模块和冻结，不替消费方 bump 指针。
+- 后续合入的 `8602d51`（Remote SSH 归属隔离）与 `0cecdbf`（Windows Antigravity CLI 只读首版）均包含 Rust 公开枚举扩展（不改 `Cursor` 公开字段与数据库 schema），具体四类消费影响分别见 [remote-ssh-attribution.md](remote-ssh-attribution.md#四类消费影响) 与 [antigravity-cli.md](antigravity-cli.md#证据与消费影响)。
 - 本地只读可复用 `sessions-recent` / `sessions-read`、逐库 `pull` / `changes`、`stores`、`roots` / `attribute` 和 `erasures`。`current` 是当前解析投影，不是有效上下文窗口；不同流的游标不能混用，`erasures` 没有增量游标。
 - `sessions-read` 没有代次锁定、事件 upper-seq 或 snapshot token；提案里的截止位置不能解释成 CLI 已提供读取上界。`session-origin` 仅查 Codex 记录的仓库远端，不是墓碑或正文许可出口。
 - 产品侧原文检索、任务授权、记忆写入 / 修订 / 删除与授权主机同步由消费方及记忆引擎维护；不另造本仓记忆权威，也不复制它们的内部工单、计数和执行序。
@@ -50,6 +53,7 @@
 
 ## C. 消费需求与性能
 
+- **[本仓，复审中]** 历史项目根枚举（`TotalStore::distinct_project_roots`，[PR #3](https://github.com/Simon995/SessionVault/pull/3) 基线 `6f0d849`）：仍在隔离分支收口，未合入 `main`。已修回退一致性、读事务快照、部分结果保留、列与索引排序规则一致与自适应跳重；待补直接 `PRAGMA` 防同名表遮蔽、去掉仅凭 `sqlite_stat1` 存在行放弃跳重、`COLLATE` 大小写不敏感匹配与偏斜分布回归。合成 VM 步数不是耗时，也不替代消费方整轮刷新验收。
 - ~~Windows Antigravity CLI 只读首版~~ ✅ `0cecdbfda52d`。状态保护、UUID 准入、坏正文冻结、专属绑定、摘要并发、定向 WSL 隔离、写者发现范围、专属游标和旧归属告警已验证；`Cursor` 保持原公共字段（双指纹收进 `content_hash` 的 `agv1:` 格式），沙箱实测 QuotaBar 仅剩 `SourceType::AntigravityCli` 1 处穷举匹配，补 1 行后全目标检查与 119 项桥接/索引单测通过。契约与四类消费影响见 [antigravity-cli.md](antigravity-cli.md#证据与消费影响)；消费方按需升级指针并自行适配。
 - ~~Remote SSH 项目归属与隔离回归~~ ✅ `8602d5128796`。本机与远端归属隔离，已验证显式登记远端根的扫描及旧 revision 的未变字节重投影。消费方适配和真实来源验收见执行顺序。
 - ~~发现阶段批量、逻辑压缩来源、按根重算、WSL 压缩长度身份缓存~~ ✅ 已交付（`c337c6d` / `6189b16` / `cbffc71` / `d92442f`）。历史样本与消费验收见快照 C 节；进程缓存并不免除重启后的首次求长度。

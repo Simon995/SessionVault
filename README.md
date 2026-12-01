@@ -4,7 +4,7 @@
 > 把"发现各 Agent 本地数据 → 增量扫描 → 归一化为 `RawEvent` → 追加保存到总库"
 > 这件最容易踩坑的事，**只实现一次**；用户主动擦除受墓碑与防复活规则保护。
 
-**能力与交付**：Claude Code / Codex 本地与 WSL 摄取、状态快照、总库正文加密、用户擦除、项目归属及多机副本读取已实现。`v2026.11.11.1`（`b9339c3`）包含控制面绑定与双层临时排除、DSH v4 复杂语义和细粒度用量证据、会话有效视图标记、元数据窄查询，以及准入、游标和完整投影的一致性修复。后续源码 `556d1f8` 的 WSL 单桥读取、`74e9ca6` 的调用级诊断与 `a1435f5` 的 rc.2 候选来源适配已合入并推送，尚未随新的独立 CLI Release 交付；源码、发布与安装状态统一见 [待做清单](docs/backlog.md)。
+**能力与交付**：Claude Code / Codex 本地与 WSL 摄取、状态快照、总库正文加密、用户擦除、项目归属及多机副本读取已实现。`v2026.11.11.1`（`b9339c3`）包含控制面绑定与双层临时排除、DSH v4 复杂语义和细粒度用量证据、会话有效视图标记、元数据窄查询，以及准入、游标和完整投影的一致性修复。后续源码 `556d1f8`（WSL 单桥读取）、`74e9ca6`（调用级诊断）、`a1435f5`（DSH rc.2 候选来源适配）、`55d1daa`（WSL 身份批探测）、`8602d51`（Claude Remote SSH 归属隔离）与 `0cecdbf`（Windows Antigravity CLI 只读首版）已合入并推送，尚未随新的独立 CLI Release 交付；源码、发布与安装状态统一见 [待做清单](docs/backlog.md)。
 
 **接入边界**：显式配置的 DSH 来源复用 `Jsonl` + `AppendLog` 接入 `catalog` / `discover` / `scan-all`，未配置时不扩大发现范围。消费方须完整持久化游标并保留证据字段；旧版整代重写器会丢失 `usage_evidence`，正式接入前须核对所有写入口。依赖测试、宿主诊断过滤、运行构建与真实来源联合验收分别核验，不能以编译通过或源码升级替代装机和生产收益。配置见下文，证据与兼容边界见 [读取状态设计](docs/dsh-read-state-design.md) §14–§15，诊断启用见 [日志规范](docs/LOGGING.md)。
 
@@ -26,7 +26,7 @@
 
 | 模块                            | 职责                                                                                                                                                                                                                                                                                                                                                                                        | 状态                                                                |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `catalog`                       | 声明式来源目录（provider × 子目录 × 形态）                                                                                                                                                                                                                                                                                                                                                  | ✅ Claude / Codex / 显式配置的 DSH v4（`v2026.11.11.1`）            |
+| `catalog`                       | 声明式来源目录（provider × 子目录 × 形态）                                                                                                                                                                                                                                                                                                                                                  | ✅ Claude / Codex / 显式配置 DSH v4（`v2026.11.11.1`）；源码另含实验性 Windows Antigravity CLI 只读来源（`0cecdbf`，未发独立 CLI） |
 | `discover`                      | 发现本地 + WSL 来源清单（不读内容）                                                                                                                                                                                                                                                                                                                                                         | ✅ 本地 + WSL                                                       |
 | `parser`                        | 行级 JSONL → `RawEvent`（Claude / Codex 字段映射、Codex 累计 token delta）                                                                                                                                                                                                                                                                                                                  | ✅                                                                  |
 | `pathnorm`                      | 宿主感知路径规范化（`HostPlatform`、UNC↔规范形、`workspace_location`）                                                                                                                                                                                                                                                                                                                      | ✅                                                                  |
@@ -49,7 +49,7 @@
 
 | 维度                | 约定                                                                                                                                                                                                        |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **来源目录**        | 声明式单一事实源：要扫哪些 provider、每平台扫哪些路径，集中维护一份（现 Codex / Claude Code，后续 Cursor / Gemini）。                                                                                       |
+| **来源目录**        | 声明式单一事实源：要扫哪些 provider、每平台扫哪些路径，集中维护一份（现 Claude Code / Codex、显式配置 DSH v4 及实验性 Windows Antigravity CLI 只读来源）。                                                                                       |
 | **provider 可扩展** | 扩展描述符与解析器；涉及公开来源类型、字段或值域时，必须核消费方构造、穷举及逐字段读取的兼容性。                                                                                                            |
 | **路径可配置**      | 现有配置根环境变量与内置候选；任意宿主 `user_config` / 新增 provider 根仍是设计目标，不能视为现成接口。                                                                                                     |
 | **宿主感知路径**    | `pathnorm` 把「裸 Unix 绝对路径如何归属」按宿主平台分叉：Windows 宿主默认 WSL、Unix 原生判 local——修掉了 QuotaBar 内建的「裸 `/abs` 一律当 WSL」假设。Unix 路径语义在 Linux 原生与 WSL 内部共用同一套函数。 |
@@ -195,9 +195,12 @@ cargo test          # 单测（WSL 实机 IT 需 SVAULT_WSL_IT=1，默认跳过�
 - [docs/LOGGING.md](docs/LOGGING.md) —— 日志规范（对齐 QuotaBar `docs/LOGGING.md`：`log` 复用宿主 sink、stdout=NDJSON/stderr=日志、正文不进日志；TumeFlow ADR-026）。
 - [docs/scan-state-model.md](docs/scan-state-model.md) —— 扫描与投影的状态模型：`AppendLogObservation` 四态、`ScanReasons` 组合原因 × `CommitPlan` 纯函数规划、`Deadline` 作为调用链参数、`Probed` 三态探测、幂等 `ProjectionToken`。
 - [docs/refresh-performance.md](docs/refresh-performance.md) —— 压缩长度、绑定守卫与 WSL 整件读取实验；计时嵌套、缓存、预算和自然刷新验收边界。
+- [docs/store-metadata.md](docs/store-metadata.md) —— 总库只读元数据查询（`event_summary` / `max_offset`）的窄查询契约与合成库对照。
 - [docs/project-identity.md](docs/project-identity.md) —— 项目身份从「现算」到「记下来」（`project_identity` 表）。
 - [docs/project-attribution.md](docs/project-attribution.md) —— 会话归属到项目根的判据与解析链。
+- [docs/remote-ssh-attribution.md](docs/remote-ssh-attribution.md) —— Claude Desktop Remote SSH 转录的项目归属隔离契约与四类消费影响。
 - [docs/dsh-ingest-survey.md](docs/dsh-ingest-survey.md)、[docs/dsh-read-state-design.md](docs/dsh-read-state-design.md) —— DSH v4 宿主来源核查记录、读取状态与实验核验接缝。
+- [docs/antigravity-cli.md](docs/antigravity-cli.md) —— Windows Antigravity CLI 只读首版契约、专属游标/绑定与四类消费影响。
 - 跨仓库决策记录见 [TumeFlow `DECISIONS.md`](https://github.com/Simon995/TumeFlow/blob/main/docs/DECISIONS.md)（ADR-018～ADR-028）。其中与本仓直接相关：**ADR-024**（交付：CLI/lib/PyO3 与钉版）、**ADR-025**（四项架构保险：source_mode / 多形态游标 / 派生路径 / 两层目录）、**ADR-026**（日志）、**ADR-027**（隐私与删除：逻辑 append-only、物理可销毁、删除跨库传播）。
 
 ## 分发与版本
