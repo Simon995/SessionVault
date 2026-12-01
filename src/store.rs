@@ -790,21 +790,177 @@ pub struct SnapshotSyncStats {
     pub appended: u64,
 }
 
+// Establish the read transaction snapshot via sqlite_schema (reserved by SQLite
+// so user tables cannot shadow it) before inspecting schema metadata or plans.
+const PROJECT_ROOTS_SNAPSHOT_SQL: &str = "SELECT 1 FROM main.sqlite_schema LIMIT 0";
+const PROJECT_ROOTS_TABLE_INFO_SQL: &str = "PRAGMA main.table_info('raw_events')";
 // Seek to the next greater value instead of visiting each event's index entry.
-// One statement keeps the entire walk in one read snapshot without ANALYZE.
-// Require the index: without it, every recursive step would scan raw_events.
+// Require the index: without a range seek on both subqueries, recursion would
+// scan the index once per distinct root. In SQLite storage-class order, every
+// TEXT value is strictly less than X'', stopping before trailing BLOBs.
 const DISTINCT_PROJECT_ROOTS_SQL: &str = r#"
 WITH RECURSIVE roots(project_root) AS (
-    SELECT MIN(project_root) FROM raw_events INDEXED BY idx_raw_events_project WHERE project_root > ''
+    SELECT MIN(project_root) FROM main.raw_events INDEXED BY idx_raw_events_project
+    WHERE project_root > '' AND project_root < X''
     UNION ALL
-    SELECT (SELECT MIN(e.project_root) FROM raw_events e INDEXED BY idx_raw_events_project
-            WHERE e.project_root > roots.project_root)
+    SELECT (SELECT MIN(e.project_root) FROM main.raw_events e INDEXED BY idx_raw_events_project
+            WHERE e.project_root > roots.project_root AND e.project_root < X'')
+    FROM roots WHERE roots.project_root IS NOT NULL
+)
+SELECT project_root FROM roots WHERE project_root IS NOT NULL
+"#;
+const EXPLAIN_DISTINCT_PROJECT_ROOTS_SQL: &str = r#"
+EXPLAIN QUERY PLAN
+WITH RECURSIVE roots(project_root) AS (
+    SELECT MIN(project_root) FROM main.raw_events INDEXED BY idx_raw_events_project
+    WHERE project_root > '' AND project_root < X''
+    UNION ALL
+    SELECT (SELECT MIN(e.project_root) FROM main.raw_events e INDEXED BY idx_raw_events_project
+            WHERE e.project_root > roots.project_root AND e.project_root < X'')
     FROM roots WHERE roots.project_root IS NOT NULL
 )
 SELECT project_root FROM roots WHERE project_root IS NOT NULL
 "#;
 const DISTINCT_PROJECT_ROOTS_FALLBACK_SQL: &str =
-    "SELECT DISTINCT project_root FROM raw_events WHERE project_root IS NOT NULL AND project_root <> ''";
+    "SELECT DISTINCT project_root FROM main.raw_events WHERE project_root > '' AND project_root < X''";
+
+/// A read transaction whose snapshot and schema version have been pinned by a
+/// query against `main.sqlite_schema`. Encoding this invariant in a type
+/// guarantees metadata/plan inspection and enumeration observe the same schema.
+struct PinnedReadSnapshot<'a>(&'a rusqlite::Transaction<'a>);
+
+impl<'a> PinnedReadSnapshot<'a> {
+    fn open(tx: &'a rusqlite::Transaction<'a>) -> rusqlite::Result<Self> {
+        tx.prepare_cached(PROJECT_ROOTS_SNAPSHOT_SQL)?.exists([])?;
+        Ok(Self(tx))
+    }
+
+    fn can_seek_project_roots(&self) -> rusqlite::Result<bool> {
+        // Non-TEXT column affinity (e.g. NUMERIC/INTEGER) can coerce a numeric
+        // TEXT key into a number during `e.project_root > roots.project_root`,
+        // causing the recursive CTE to loop because INTEGER < TEXT.
+        if !self.project_root_column_has_text_affinity()? {
+            return Ok(false);
+        }
+        // Verify SQLite plans a covering-index range seek for both the anchor
+        // and recursive step; partial indexes, composite indexes, expression
+        // indexes, and collation mismatches fall back instead of O(K * N).
+        let mut stmt = match self.0.prepare(EXPLAIN_DISTINCT_PROJECT_ROOTS_SQL) {
+            Ok(stmt) => stmt,
+            Err(err) if is_sqlite_query_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mut rows = match stmt.query([]) {
+            Ok(rows) => rows,
+            Err(err) if is_sqlite_query_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mut range_seeks = 0u32;
+        while let Some(row) = match rows.next() {
+            Ok(row) => row,
+            Err(err) if is_sqlite_query_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        } {
+            let detail: String = row.get(3)?;
+            if detail.contains(
+                "USING COVERING INDEX idx_raw_events_project (project_root>? AND project_root<?)",
+            ) {
+                range_seeks += 1;
+            }
+        }
+        Ok(range_seeks == 2)
+    }
+
+    fn project_root_column_has_text_affinity(&self) -> rusqlite::Result<bool> {
+        let mut stmt = self.0.prepare(PROJECT_ROOTS_TABLE_INFO_SQL)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "project_root" {
+                let declared: String = row.get(2)?;
+                let upper = declared.to_ascii_uppercase();
+                // SQLite rule 2: TEXT affinity iff declared type contains CHAR,
+                // CLOB, or TEXT (and not INT, which has higher precedence).
+                return Ok(!upper.contains("INT")
+                    && (upper.contains("TEXT")
+                        || upper.contains("CHAR")
+                        || upper.contains("CLOB")));
+            }
+        }
+        Ok(false)
+    }
+}
+
+enum RootQueryOutcome {
+    Complete(Vec<String>),
+    Partial(Vec<String>, rusqlite::Error),
+    FailedBeforeFirstRow(rusqlite::Error),
+}
+
+fn read_project_roots(conn: &Connection, sql: &str) -> RootQueryOutcome {
+    let mut stmt = match conn.prepare_cached(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => return RootQueryOutcome::FailedBeforeFirstRow(err),
+    };
+    let mut roots = Vec::new();
+    let mut saw_row = false;
+    let outcome = match stmt.query([]) {
+        Err(err) => RootQueryOutcome::FailedBeforeFirstRow(err),
+        Ok(mut rows) => loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    saw_row = true;
+                    if let Ok(root) = row.get(0) {
+                        roots.push(root);
+                    }
+                }
+                Ok(None) => break RootQueryOutcome::Complete(roots),
+                Err(err) => {
+                    break if saw_row {
+                        RootQueryOutcome::Partial(roots, err)
+                    } else {
+                        RootQueryOutcome::FailedBeforeFirstRow(err)
+                    };
+                }
+            }
+        },
+    };
+    if let RootQueryOutcome::FailedBeforeFirstRow(ref err) = outcome {
+        if is_sqlite_query_error(err) {
+            stmt.discard();
+        }
+    }
+    outcome
+}
+
+fn finish_project_roots(stage: &str, outcome: RootQueryOutcome) -> Vec<String> {
+    match outcome {
+        RootQueryOutcome::Complete(roots) => roots,
+        RootQueryOutcome::Partial(roots, err) => {
+            log::debug!(
+                target: crate::logging::tag::SQLITE,
+                "historical project-root {stage} stopped after {} valid roots: {err}",
+                roots.len()
+            );
+            roots
+        }
+        RootQueryOutcome::FailedBeforeFirstRow(err) => {
+            log::debug!(
+                target: crate::logging::tag::SQLITE,
+                "historical project-root {stage} unavailable: {err}"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn is_sqlite_query_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. }
+            if error.extended_code == rusqlite::ffi::SQLITE_ERROR
+    )
+}
 
 /// `raw_events` 表 DDL（建库 + 迁移共用）。
 ///
@@ -2794,46 +2950,39 @@ impl TotalStore {
     /// ⚠️ 它们**不是**项目根 —— 恰恰相反，其中大多是子目录（同一个项目被记成 11 个
     /// `project_root` 正是本 ADR 的症状）。发现侧要对每一条上溯到真正的根。
     ///
-    /// 🔴 **查询失败返回空，单条坏值只跳过该条**：发现是加法能力，它坏了该少发现几个根，
-    /// 不该让摄取停下（与 [`Self::register_project_root`] 同一条）。
+    /// 🔴 **查询失败不阻塞摄取**：保留已读到的候选，单条坏值只跳过该条。
+    /// 尚未读到根时发生失败，仍按既有接口返回空（与 [`Self::register_project_root`] 同一条）。
     pub fn distinct_project_roots(&self) -> Vec<String> {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(mut conn) = self.conn.lock() else {
             return Vec::new();
         };
-        let read_roots = |sql| -> rusqlite::Result<Vec<String>> {
-            let mut stmt = conn.prepare_cached(sql)?;
-            let mut rows = stmt.query([])?;
-            let mut roots = Vec::new();
-            while let Some(row) = rows.next()? {
-                if let Ok(root) = row.get(0) {
-                    roots.push(root);
-                }
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(err) => {
+                return finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err));
             }
-            Ok(roots)
         };
-        match read_roots(DISTINCT_PROJECT_ROOTS_SQL) {
-            Ok(roots) => roots,
-            // INDEXED BY reports SQLITE_ERROR when the index is absent, including
-            // when SQLite recompiles a cached statement on its first step. Check
-            // the schema to distinguish it from other SQL errors, without retrying
-            // a busy or broken connection or relying on SQLite's error text.
-            Err(
-                rusqlite::Error::SqliteFailure(error, _)
-                | rusqlite::Error::SqlInputError { error, .. },
-            ) if error.extended_code == rusqlite::ffi::SQLITE_ERROR => {
-                let missing = conn.query_row(
-                    "SELECT NOT EXISTS (SELECT 1 FROM main.sqlite_schema
-                     WHERE type = 'index' AND tbl_name = 'raw_events' AND name = 'idx_raw_events_project')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                );
-                if matches!(missing, Ok(true)) {
-                    read_roots(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
+        let snapshot = match PinnedReadSnapshot::open(&tx) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                return finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err));
             }
-            Err(_) => Vec::new(),
+        };
+        match snapshot.can_seek_project_roots() {
+            Ok(true) => match read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_SQL) {
+                RootQueryOutcome::FailedBeforeFirstRow(err) if is_sqlite_query_error(&err) => {
+                    finish_project_roots(
+                        "fallback",
+                        read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
+                    )
+                }
+                outcome => finish_project_roots("read", outcome),
+            },
+            Ok(false) => finish_project_roots(
+                "fallback",
+                read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
+            ),
+            Err(err) => finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err)),
         }
     }
 
@@ -8622,6 +8771,107 @@ mod tests {
         );
     }
 
+    fn seed_project_root_distribution(conn: &Connection, unique: i32, tail: i32) {
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < ?1+?2)
+             INSERT INTO raw_events (ingested_at, schema_version, source_type, source_location,
+                source_path, source_session_id, seq, event_type, project_root, event_json)
+             SELECT 0, 1, 'claude_code', 'local', '/sample', 'sample', n, 'message',
+                    CASE WHEN n <= ?1 THEN printf('/repo/%06d', n) ELSE '/zzz-tail' END, '{}' FROM seq",
+            [unique, tail],
+        )
+        .unwrap();
+    }
+
+    // Counts cached statements executed by the public method after resetting
+    // pre-warmed counters, plus an uncached DISTINCT control.
+    fn measure_project_roots(store: &TotalStore) -> (Vec<String>, i32, i32, i32) {
+        use rusqlite::StatementStatus::VmStep;
+        let reset = |conn: &Connection| {
+            let steps = |sql| {
+                conn.prepare_cached(sql)
+                    .ok()
+                    .map_or(0, |stmt| stmt.reset_status(VmStep))
+            };
+            (
+                steps(DISTINCT_PROJECT_ROOTS_SQL),
+                steps(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
+            )
+        };
+        reset(&store.conn.lock().unwrap());
+        let mut roots = store.distinct_project_roots();
+        let conn = store.conn.lock().unwrap();
+        let (seek, linear) = reset(&conn);
+        let mut stmt = conn.prepare(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap();
+        let mut expected = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        roots.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(roots, expected);
+        (roots, seek, linear, stmt.get_status(VmStep))
+    }
+
+    // Runs the public method with an empty statement cache (no prepare_cached
+    // before the call) and then inspects which cached statement actually ran.
+    fn measure_project_roots_cold(store: &TotalStore) -> (Vec<String>, i32, i32) {
+        use rusqlite::StatementStatus::VmStep;
+        store.conn.lock().unwrap().flush_prepared_statement_cache();
+        let mut roots = store.distinct_project_roots();
+        let conn = store.conn.lock().unwrap();
+        let steps = |sql| {
+            conn.prepare_cached(sql)
+                .ok()
+                .map_or(0, |stmt| stmt.reset_status(VmStep))
+        };
+        let seek = steps(DISTINCT_PROJECT_ROOTS_SQL);
+        let linear = steps(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL);
+        let mut stmt = conn.prepare(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap();
+        let mut expected = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        roots.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(roots, expected);
+        (roots, seek, linear)
+    }
+
+    #[test]
+    fn distinct_project_roots_matches_distinct_across_distributions_and_analyze() {
+        let store = TotalStore::open_in_memory().unwrap();
+        seed_project_roots(&store.conn.lock().unwrap());
+        let (roots, seek, linear, old) = measure_project_roots(&store);
+        assert_eq!(roots.len(), 6);
+        assert!(seek > 0 && linear == 0);
+        assert!(seek * 4 < old);
+        eprintln!("duplicates (no stats): old={old}, cte={seek} VM steps");
+
+        store.conn.lock().unwrap().execute_batch("ANALYZE").unwrap();
+        let (analyzed, seek, linear, old_analyzed) = measure_project_roots(&store);
+        assert_eq!(analyzed, roots);
+        assert!(seek > 0 && linear == 0);
+        eprintln!("duplicates (analyzed): old={old_analyzed}, cte={seek} VM steps");
+
+        let tail_store = TotalStore::open_in_memory().unwrap();
+        seed_project_root_distribution(&tail_store.conn.lock().unwrap(), 256, 100_000);
+        let (tail_roots, seek, linear, old_tail) = measure_project_roots(&tail_store);
+        assert_eq!(tail_roots.len(), 257);
+        assert!(seek > 0 && linear == 0);
+        assert!(seek * 10 < old_tail);
+        eprintln!("256 unique + 100k tail (no stats): old={old_tail}, cte={seek} VM steps");
+
+        let unique_store = TotalStore::open_in_memory().unwrap();
+        seed_project_root_distribution(&unique_store.conn.lock().unwrap(), 2_048, 0);
+        let (uniq_roots, seek, linear, old_uniq) = measure_project_roots(&unique_store);
+        assert_eq!(uniq_roots.len(), 2_048);
+        assert!(seek > 0 && linear == 0);
+        eprintln!("2048 unique (no stats): old={old_uniq}, cte={seek} VM steps");
+    }
+
     #[test]
     fn distinct_project_roots_scans_once_when_the_index_is_missing() {
         use rusqlite::StatementStatus;
@@ -8658,10 +8908,9 @@ mod tests {
             "the fallback must make a single scan (fullscan steps: {scanned})"
         );
         drop(fallback);
-        conn.flush_prepared_statement_cache();
         drop(conn);
-        let mut roots = store.distinct_project_roots();
-        roots.sort_unstable();
+        let (roots, seek, linear) = measure_project_roots_cold(&store);
+        assert!(seek == 0 && linear > 0, "cold cache must use only fallback");
         assert_eq!(
             roots, expected,
             "fall back when preparing without the index"
@@ -8669,34 +8918,342 @@ mod tests {
     }
 
     #[test]
+    fn distinct_project_roots_handles_partial_and_alternate_indexes() {
+        let store = TotalStore::open_in_memory().unwrap();
+        seed_project_roots(&store.conn.lock().unwrap());
+        let (expected, seek, _, _) = measure_project_roots(&store);
+        assert!(seek > 0);
+
+        // Partial, composite, expression, and mismatched-collation indexes cannot
+        // range-seek on project_root: all must fall back to DISTINCT instead of
+        // returning empty or degrading into O(K * N) full index scans.
+        for replacement in [
+            "CREATE INDEX idx_raw_events_project ON raw_events(project_root) WHERE project_root <> ''",
+            "CREATE INDEX idx_raw_events_project ON raw_events(source_type, project_root)",
+            "CREATE INDEX idx_raw_events_project ON raw_events(lower(project_root))",
+            "CREATE INDEX idx_raw_events_project ON raw_events(project_root COLLATE NOCASE)",
+        ] {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("DROP INDEX idx_raw_events_project")
+                    .unwrap();
+                conn.execute_batch(replacement).unwrap();
+            }
+            let (warm, seek, linear, _) = measure_project_roots(&store);
+            assert_eq!(warm, expected, "warm cache: {replacement}");
+            assert!(
+                seek == 0 && linear > 0,
+                "must fall back instead of O(K*N) scan: {replacement}"
+            );
+            let (cold, seek, linear) = measure_project_roots_cold(&store);
+            assert_eq!(cold, expected, "cold cache: {replacement}");
+            assert!(
+                seek == 0 && linear > 0,
+                "cold cache must fall back: {replacement}"
+            );
+        }
+
+        // Equivalent lowercase `COLLATE binary` must stay on the fast seek path.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_raw_events_project;
+                 CREATE INDEX idx_raw_events_project ON raw_events(project_root COLLATE binary);",
+            )
+            .unwrap();
+        }
+        let (roots, seek, linear) = measure_project_roots_cold(&store);
+        assert_eq!(roots, expected);
+        assert!(
+            seek > 0 && linear == 0,
+            "lowercase COLLATE binary must use the indexed seek path"
+        );
+    }
+
+    #[test]
+    fn distinct_project_roots_preserves_nonbinary_column_semantics() {
+        // Insert lowercase '/z001' before uppercase '/Z001' so any collation
+        // mismatch between index scan order and table DISTINCT order is exposed.
+        for (index_ddl, expect_seek) in [
+            (
+                "CREATE INDEX idx_raw_events_project ON raw_events(project_root COLLATE BINARY)",
+                false,
+            ),
+            (
+                "CREATE INDEX idx_raw_events_project ON raw_events(project_root COLLATE NOCASE)",
+                true,
+            ),
+        ] {
+            let store = TotalStore::open_in_memory().unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                let ddl: String = conn
+                    .query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='raw_events'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let binary = "project_root        TEXT,";
+                assert_eq!(ddl.matches(binary).count(), 1);
+                conn.execute_batch("DROP TABLE raw_events").unwrap();
+                conn.execute_batch(
+                    &ddl.replace(binary, "project_root        TEXT COLLATE NOCASE,"),
+                )
+                .unwrap();
+                conn.execute_batch(index_ddl).unwrap();
+                conn.execute_batch(
+                    "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<301)
+                     INSERT INTO raw_events (ingested_at, schema_version, source_type, source_location,
+                       source_path, source_session_id, seq, event_type, project_root, event_json)
+                     SELECT 0, 1, 'claude_code', 'local', '/sample', 'sample', n, 'message',
+                       CASE n WHEN 0 THEN '/z001' WHEN 1 THEN '/a000' ELSE printf('/Z%03d', n - 1) END, '{}' FROM seq",
+                )
+                .unwrap();
+            }
+            let (roots, seek, linear) = measure_project_roots_cold(&store);
+            assert_eq!(
+                roots.len(),
+                301,
+                "NOCASE column must coalesce /z001 and /Z001 without duplicates ({index_ddl})"
+            );
+            if expect_seek {
+                assert!(seek > 0 && linear == 0, "matching NOCASE index should seek");
+            } else {
+                assert!(
+                    seek == 0 && linear > 0,
+                    "mismatched BINARY index on NOCASE column must fall back"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_project_roots_falls_back_on_numeric_affinity_column() {
+        let (dir, path) = file_store_with_snapshot("roots-numeric-affinity");
+        {
+            let conn = Connection::open(&path).unwrap();
+            // Seed a real TEXT '123' while column has TEXT affinity, then switch
+            // the schema declaration to NUMERIC (simulating legacy untyped/migrated
+            // data) and insert a real INTEGER 456.
+            conn.execute_batch(
+                "INSERT INTO raw_events (ingested_at, schema_version, source_type, source_location,
+                    source_path, source_session_id, seq, event_type, project_root, event_json)
+                 VALUES
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 1, 'message', '/a', '{}'),
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 2, 'message', '123', '{}');",
+            )
+            .unwrap();
+            let ddl: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='raw_events'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let text_col = "project_root        TEXT,";
+            assert_eq!(ddl.matches(text_col).count(), 1);
+            let numeric_ddl = ddl.replace(text_col, "project_root        NUMERIC,");
+            conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            conn.execute(
+                "UPDATE main.sqlite_schema SET sql = ?1 WHERE type='table' AND name='raw_events'",
+                [numeric_ddl],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA writable_schema = RESET")
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "REINDEX idx_raw_events_project;
+                 INSERT INTO raw_events (ingested_at, schema_version, source_type, source_location,
+                    source_path, source_session_id, seq, event_type, project_root, event_json)
+                 VALUES (0, 1, 'claude_code', 'local', '/sample', 'sample', 3, 'message', 456, '{}');",
+            )
+            .unwrap();
+            let types: Vec<String> = [1, 2, 3]
+                .into_iter()
+                .map(|seq| {
+                    conn.query_row(
+                        "SELECT typeof(project_root) FROM raw_events WHERE seq = ?1",
+                        [seq],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(types, ["text", "text", "integer"]);
+        }
+        let store =
+            TotalStore::open_read_only_with_key(&path, StoreKey::from_bytes([7; 32])).unwrap();
+        let (roots, seek, linear) = measure_project_roots_cold(&store);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            seek == 0 && linear > 0,
+            "NUMERIC column must fall back instead of looping on numeric TEXT keys"
+        );
+        assert_eq!(
+            roots,
+            ["/a", "123"],
+            "real INTEGER storage class must be skipped while preserving TEXT roots"
+        );
+    }
+
+    #[test]
+    fn distinct_project_roots_survives_cross_connection_index_changes_via_public_api() {
+        let (dir, path) = file_store_with_snapshot("roots-schema-wal");
+        let writer = Connection::open(&path).unwrap();
+        let journal: String = writer
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
+        let store =
+            TotalStore::open_read_only_with_key(&path, StoreKey::from_bytes([7; 32])).unwrap();
+        seed_project_roots(&writer);
+        let (expected, seek, _, _) = measure_project_roots(&store);
+        assert_eq!(expected.len(), 6);
+        assert!(seek > 0);
+
+        // Start from a warm valid index and transition directly to a same-named
+        // partial index in one DDL batch, then drop, restore, and verify fast path resumes.
+        let steps = [
+            (
+                "DROP INDEX idx_raw_events_project; CREATE INDEX idx_raw_events_project ON raw_events(project_root) WHERE project_root <> ''",
+                false,
+            ),
+            (
+                "DROP INDEX idx_raw_events_project; CREATE INDEX idx_raw_events_project ON raw_events(project_root)",
+                true,
+            ),
+            ("DROP INDEX idx_raw_events_project", false),
+            (
+                "CREATE INDEX idx_raw_events_project ON raw_events(project_root)",
+                true,
+            ),
+        ];
+        for cold in [false, true] {
+            for (ddl, expect_seek) in steps {
+                writer.execute_batch(ddl).unwrap();
+                let (got, seek, linear) = if cold {
+                    measure_project_roots_cold(&store)
+                } else {
+                    let (r, s, l, _) = measure_project_roots(&store);
+                    (r, s, l)
+                };
+                assert_eq!(got, expected, "cold={cold}, ddl={ddl}");
+                if expect_seek {
+                    assert!(
+                        seek > 0 && linear == 0,
+                        "restored index must resume fast path immediately (cold={cold}, ddl={ddl})"
+                    );
+                } else {
+                    assert!(
+                        seek == 0 && linear > 0,
+                        "unusable/missing index must fall back (cold={cold}, ddl={ddl})"
+                    );
+                }
+            }
+        }
+        drop(store);
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_root_reader_keeps_partial_results_on_step_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        // SQLite emits one valid row before the second sqlite3_step reports overflow.
+        let partial_sql = "SELECT CASE WHEN i = 2 THEN abs(-9223372036854775808) ELSE '/first' END
+                           FROM (SELECT 1 AS i UNION ALL SELECT 2)";
+        match read_project_roots(&conn, partial_sql) {
+            RootQueryOutcome::Partial(roots, _) => assert_eq!(roots, ["/first"]),
+            RootQueryOutcome::Complete(roots) => panic!("expected step error, got {roots:?}"),
+            RootQueryOutcome::FailedBeforeFirstRow(err) => {
+                panic!("expected partial result before error, got {err}")
+            }
+        }
+        // First row is undecodable (saw_row=true, roots=[]) followed by step error:
+        // must still report Partial so caller does not misclassify as pre-first-row failure.
+        let bad_first_then_err =
+            "SELECT CASE WHEN i = 2 THEN abs(-9223372036854775808) ELSE CAST(X'80' AS TEXT) END
+             FROM (SELECT 1 AS i UNION ALL SELECT 2)";
+        match read_project_roots(&conn, bad_first_then_err) {
+            RootQueryOutcome::Partial(roots, _) => assert!(roots.is_empty()),
+            RootQueryOutcome::Complete(roots) => panic!("expected step error, got {roots:?}"),
+            RootQueryOutcome::FailedBeforeFirstRow(err) => {
+                panic!("saw_row=true must not report FailedBeforeFirstRow: {err}")
+            }
+        }
+        // An error before any row is produced must remain distinguishable for fallback.
+        let fail_first_sql = "SELECT abs(-9223372036854775808)";
+        assert!(matches!(
+            read_project_roots(&conn, fail_first_sql),
+            RootQueryOutcome::FailedBeforeFirstRow(_)
+        ));
+    }
+
+    #[test]
     fn distinct_project_roots_keeps_valid_roots_when_a_value_cannot_decode() {
         let store = TotalStore::open_in_memory().unwrap();
-        let mut expected = {
-            let conn = store.conn.lock().unwrap();
-            seed_project_roots(&conn);
-            drop(conn);
-            store.distinct_project_roots()
-        };
+        seed_project_roots(&store.conn.lock().unwrap());
+        let mut expected = store.distinct_project_roots();
+        expected.push("/a\0b".into());
         expected.sort_unstable();
-        assert_eq!(expected.len(), 6);
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE raw_events SET project_root = X'80' WHERE project_root IS NULL")
+        assert_eq!(expected.len(), 7);
+        {
+            let conn = store.conn.lock().unwrap();
+            // Cover malformed UTF-8 between valid roots and above ASCII, valid UTF-8
+            // with embedded NUL, and empty/UTF-8-shaped/large BLOBs.
+            conn.execute_batch(
+                "UPDATE raw_events SET project_root = CAST(X'2F6D80' AS TEXT) WHERE project_root IS NULL;
+                 INSERT INTO raw_events (ingested_at, schema_version, source_type, source_location,
+                    source_path, source_session_id, seq, event_type, project_root, event_json)
+                 VALUES
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 999991, 'message', CAST(X'FF' AS TEXT), '{}'),
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 999992, 'message', CAST(X'2F610062' AS TEXT), '{}'),
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 999993, 'message', X'', '{}'),
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 999994, 'message', X'2F61', '{}'),
+                    (0, 1, 'claude_code', 'local', '/sample', 'sample', 999995, 'message', zeroblob(4096), '{}');",
+            )
             .unwrap();
-        let mut indexed = store.distinct_project_roots();
-        indexed.sort_unstable();
+            let mut stmt = conn.prepare(DISTINCT_PROJECT_ROOTS_SQL).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                assert!(
+                    matches!(row.get_ref(0).unwrap(), rusqlite::types::ValueRef::Text(_)),
+                    "fast SQL must stop before BLOBs and emit only TEXT values"
+                );
+            }
+        }
+        let (indexed, seek, linear, _) = measure_project_roots(&store);
+        assert!(
+            seek > 0 && linear == 0,
+            "must exercise the indexed fast path"
+        );
+        assert_eq!(indexed, expected, "indexed read must match baseline roots");
         store
             .conn
             .lock()
             .unwrap()
             .execute_batch("DROP INDEX idx_raw_events_project")
             .unwrap();
-        let mut fallback = store.distinct_project_roots();
-        fallback.sort_unstable();
-        assert_eq!(indexed, expected, "indexed read must preserve valid roots");
-        assert_eq!(fallback, expected, "fallback must preserve valid roots");
+        let (fallback, _, linear, _) = measure_project_roots(&store);
+        assert!(
+            linear > 0,
+            "warm cache must fall back to DISTINCT when index is dropped"
+        );
+        assert_eq!(
+            fallback, expected,
+            "warm fallback must match baseline roots"
+        );
+        let (cold_fallback, seek, linear) = measure_project_roots_cold(&store);
+        assert!(seek == 0 && linear > 0, "cold cache must run only DISTINCT");
+        assert_eq!(
+            cold_fallback, expected,
+            "cold fallback must match baseline roots"
+        );
     }
 
     #[test]
@@ -8725,31 +9282,40 @@ mod tests {
             .busy_handler(Some(refuse_busy))
             .unwrap();
         writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        // Use the same warmed SQL and handler as the public call. Count attempts,
-        // not wall time: the handler refuses every lock wait immediately.
-        let error = store
-            .conn
-            .lock()
-            .unwrap()
-            .prepare_cached(DISTINCT_PROJECT_ROOTS_SQL)
-            .and_then(|mut stmt| stmt.exists([]))
-            .unwrap_err();
+        // Use the same warmed snapshot probe and handler as the public call.
+        // Count attempts, not wall time: the handler refuses every lock wait immediately.
+        let error = {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            PinnedReadSnapshot::open(&tx).err().unwrap()
+        };
         assert_eq!(
             error.sqlite_error_code(),
             Some(rusqlite::ErrorCode::DatabaseBusy)
         );
         let one_query = BUSY_CALLS.with(|calls| calls.replace(0));
         assert!(one_query > 0, "the control query must hit the lock");
-        let roots = store.distinct_project_roots();
-        let public_call = BUSY_CALLS.with(|calls| calls.replace(0));
+
+        let warm_roots = store.distinct_project_roots();
+        let warm_calls = BUSY_CALLS.with(|calls| calls.replace(0));
+
+        store.conn.lock().unwrap().flush_prepared_statement_cache();
+        let cold_roots = store.distinct_project_roots();
+        let cold_calls = BUSY_CALLS.with(|calls| calls.replace(0));
+
         writer.execute_batch("ROLLBACK").unwrap();
         drop(store);
         drop(writer);
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(roots.is_empty());
+        assert!(warm_roots.is_empty());
+        assert!(cold_roots.is_empty());
         assert_eq!(
-            public_call, one_query,
-            "a busy query must not trigger fallback"
+            warm_calls, one_query,
+            "a busy warm query must not trigger fallback"
+        );
+        assert_eq!(
+            cold_calls, one_query,
+            "a busy cold query must not trigger fallback"
         );
     }
 
