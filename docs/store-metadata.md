@@ -45,3 +45,20 @@ cargo test --features store,acceptance-fixtures --test cli_union_it --test cli_r
 库回归另直接使用 bundled SQLite 的 `StatementStatus` 比较：旧查询 `FullscanStep > 0`，新摘要 `FullscanStep == 0` 且 `VmStep` 更少；不使用不稳定的耗时阈值。语义回归覆盖空库、Rollback 后保留两代、墓碑物理删除后的计数与水位。CLI 集成回归核对输出字段与计数，并验证旧库只读查询前后未迁移。
 
 上述 2026-11-10 测量阶段未替换已安装 CLI、未访问真库。该修复随后已随 `v2026.11.11.1`（`b9339c3`）正式发布，本机独立 CLI 已升级；是否满足消费方生产时限仍由其按实际库与调用链复测，不能用本表的 SQL 时间替代。当前发布与任务状态只维护在 [backlog.md](backlog.md)。
+
+## 历史项目根枚举
+
+`TotalStore::distinct_project_roots()` 枚举所有保留事件里的非空文本根候选，不只看当前投影。读事务先经保留名 `main.sqlite_schema` 钉住读快照（以 `PinnedReadSnapshot` 类型保证选路与枚举看到同一份 schema），再用纯安全的 `PRAGMA main.table_info('raw_events')` 确认 `project_root` 为 `TEXT` 亲和列，并用 `EXPLAIN QUERY PLAN` 核实锚点与递归子查询均按 `USING COVERING INDEX idx_raw_events_project (project_root>? AND project_root<?)` 做范围下探（零 `unsafe`，不依赖 `sqlite_stat1`）。
+
+索引缺失、部分索引、复合索引、表达式索引、排序规则不匹配或非 `TEXT` 亲和列均直接回退执行单次 `SELECT DISTINCT ... WHERE project_root > '' AND project_root < X''`；热缓存失效语句首行前报 `SQLITE_ERROR` 时丢弃该缓存项并回退；忙锁等非 `SQLITE_ERROR` 错误不回退、不重试。查询中途步进出错保留已读到的根，单条不能解码只跳过该条。
+
+用 `cargo test --lib --features store project_root -- --nocapture` 复现。2026-12-01 隔离合成库对照如下：执行实际库方法，与对齐范围条件的 `DISTINCT` 逐项比较排序后的根。数字为顶层缓存枚举语句的 SQLite VM 步数（不含事务起止与选路语句），**不是耗时**，也不能外推消费方整轮刷新收益；全唯一分布下按根定位会多做索引下探，取舍上优先保证无统计信息的高重复历史库跳重收益与实现简单性。
+
+| 合成数据 | 统计信息 | 范围 `DISTINCT` | 递归跳重（CTE） |
+| --- | --- | ---: | ---: |
+| 8,192 行，6 个非空候选根 | 无 | 24,597 | 261 |
+| 同一数据 | `ANALYZE` 后 | 56 | 261 |
+| 256 个唯一根，尾段一个根重复 100,000 次 | 无 | 401,547 | 9,799 |
+| 2,048 行，根各不相同 | 无 | 12,297 | 77,857 |
+
+回归覆盖冷、热语句缓存下缺索引及部分/复合/表达式/异排序规则索引回退、小写 `COLLATE binary`、`NOCASE` 列与倒序大小写变体、`NUMERIC` 亲和列（含真实 `TEXT '123'` 与 `INTEGER 456`）、WAL 下跨连接单步切换与恢复索引（经公开 `distinct_project_roots()` 入口）、冷热忙锁不重试、畸形 UTF-8 / 含 `NUL` 的合法 UTF-8 / 多类 `BLOB`，以及首行有效或不可解码后中途步进出错。未接触真实库或替换安装版本。
