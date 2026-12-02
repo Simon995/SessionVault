@@ -4,7 +4,7 @@
 > 把"发现各 Agent 本地数据 → 增量扫描 → 归一化为 `RawEvent` → 追加保存到总库"
 > 这件最容易踩坑的事，**只实现一次**；用户主动擦除受墓碑与防复活规则保护。
 
-**能力与交付**：Claude Code / Codex 本地与 WSL 摄取、状态快照、总库正文加密、用户擦除、项目归属及多机副本读取已实现。`v2026.11.11.1`（`b9339c3`）包含控制面绑定与双层临时排除、DSH v4 复杂语义和细粒度用量证据、会话有效视图标记、元数据窄查询，以及准入、游标和完整投影的一致性修复。后续源码 `556d1f8`（WSL 单桥读取）、`74e9ca6`（调用级诊断）、`a1435f5`（DSH rc.2 候选来源适配）、`55d1daa`（WSL 身份批探测）、`8602d51`（Claude Remote SSH 归属隔离）与 `0cecdbf`（Windows Antigravity CLI 只读首版）已合入并推送，尚未随新的独立 CLI Release 交付；源码、发布与安装状态统一见 [待做清单](docs/backlog.md)。
+**能力与交付**：支持 Claude Code / Codex 本地与 WSL 摄取、显式配置的 DSH v4 来源、总库正文加密、用户擦除、项目归属及多机副本读取。主线源码也包含 WSL 刷新优化、Claude Remote SSH 归属隔离、Windows Antigravity CLI 实验性只读扫描与历史项目根枚举优化。主线能力不等于独立 CLI 已发版或消费方已验收；版本、安装与验收进度统一见 [待做清单](docs/backlog.md)。
 
 **接入边界**：显式配置的 DSH 来源复用 `Jsonl` + `AppendLog` 接入 `catalog` / `discover` / `scan-all`，未配置时不扩大发现范围。消费方须完整持久化游标并保留证据字段；旧版整代重写器会丢失 `usage_evidence`，正式接入前须核对所有写入口。依赖测试、宿主诊断过滤、运行构建与真实来源联合验收分别核验，不能以编译通过或源码升级替代装机和生产收益。配置见下文，证据与兼容边界见 [读取状态设计](docs/dsh-read-state-design.md) §14–§15，诊断启用见 [日志规范](docs/LOGGING.md)。
 

@@ -50,7 +50,7 @@ cargo test --features store,acceptance-fixtures --test cli_union_it --test cli_r
 
 `TotalStore::distinct_project_roots()` 枚举所有保留事件里的非空文本根候选，不只看当前投影。读事务先经保留名 `main.sqlite_schema` 钉住读快照（以 `PinnedReadSnapshot` 类型保证选路与枚举看到同一份 schema），再用纯安全的 `PRAGMA main.table_info('raw_events')` 确认 `project_root` 为 `TEXT` 亲和列，并用 `EXPLAIN QUERY PLAN` 核实锚点与递归子查询均按 `USING COVERING INDEX idx_raw_events_project (project_root>? AND project_root<?)` 做范围下探（零 `unsafe`，不依赖 `sqlite_stat1`）。
 
-索引缺失、部分索引、复合索引、表达式索引、排序规则不匹配或非 `TEXT` 亲和列均直接回退执行单次 `SELECT DISTINCT ... WHERE project_root > '' AND project_root < X''`；热缓存失效语句首行前报 `SQLITE_ERROR` 时丢弃该缓存项并回退；忙锁等非 `SQLITE_ERROR` 错误不回退、不重试。查询中途步进出错保留已读到的根，单条不能解码只跳过该条。
+非 `TEXT` 亲和列，或计划未确认两次覆盖索引范围查找（如索引缺失、同名索引不能按 `project_root` 做范围查找、排序规则不匹配），回退到单次 `SELECT DISTINCT ... WHERE project_root > '' AND project_root < X''`。快路径首行前报基础 `SQLITE_ERROR` 时回退，若已取得缓存语句则丢弃该项；忙锁不回退、不重试。SQLite 产出首行后，即使该行不可解码，中途步进出错也只保留已解码的根，不重跑。
 
 用 `cargo test --lib --features store project_root -- --nocapture` 复现。2026-12-01 隔离合成库对照如下：执行实际库方法，与对齐范围条件的 `DISTINCT` 逐项比较排序后的根。数字为顶层缓存枚举语句的 SQLite VM 步数（不含事务起止与选路语句），**不是耗时**，也不能外推消费方整轮刷新收益；全唯一分布下按根定位会多做索引下探，取舍上优先保证无统计信息的高重复历史库跳重收益与实现简单性。
 

@@ -1,21 +1,20 @@
 # 待做清单
 
-> 最后整理：2026-12-01。这里只维护当前任务、依赖和执行顺序；A–H 是稳定分类，不表示优先级。**[人]** 表示人的决定，**[本仓]** 表示本仓工作，**[等]** 表示外部条件。
+> 最后整理：2026-12-02。这里只维护当前任务、依赖和执行顺序；A–H 是稳定分类，不表示优先级。**[人]** 表示人的决定，**[本仓]** 表示本仓工作，**[等]** 表示外部条件。
 > 历史实测和已完成细节见 [2026-11-11 快照](backlog-history-20261111.md) 与各专题文档。未被新决定取代的约束继续有效。
 
-## 当前状态（2026-12-01 核）
+## 当前状态（2026-12-02 核）
 
-- **主线源码**：历史项目根枚举（`TotalStore::distinct_project_roots`，[PR #3](https://github.com/Simon995/SessionVault/pull/3) 及复审加固）已合入 `main`（`540ce6d` / `e608a9a`），验证记录见 [store-metadata.md](store-metadata.md#历史项目根枚举)；Windows Antigravity CLI 只读首版已在 `0cecdbfda52d` 实现，契约与四类消费影响见 [antigravity-cli.md](antigravity-cli.md)；Remote SSH 归属已在 `8602d5128796` 实现，验收见 [归属契约](remote-ssh-attribution.md)。更早提交见 B 节。
+- **主线源码**：历史项目根枚举已合入并推送 `main`；原 [Simon995/SessionVault#3](https://github.com/Simon995/SessionVault/pull/3) 已关闭，其远端分支后续分页实验未合入。Remote SSH 归属隔离和 Windows Antigravity CLI 只读首版也已交付源码；提交与契约见 C 节。
 - **独立 CLI**：GitHub [最新正式 Release](https://github.com/Simon995/SessionVault/releases/tag/v2026.11.11.1) 仍为 `v2026.11.11.1`；远端 tag 解引用为 `b9339c3`，本机约定安装入口的 `--version` 同样指向 `b9339c3`。不把 main 上的后续源码算进该版。
-- **消费验收**：依赖指针提交、构建、安装后正在运行的版本、真实来源或自然首轮验收分别确认。本仓已与写入方对齐 Remote SSH 副本正常刷新验收口径（活动 SSH、缺源归档与同名本机/WSL 对照在同一正常刷新内双库对账，以及无变化复跑零重复），目前尚无关闭 Remote SSH 存量订正、WSL 完整首轮复验或 DSH 真实联合验收的记录；项目根枚举优化不替代存量订正验收。消费方的内部进展在各自仓库维护。
+- **消费验收**：写入方报告固定双库副本经正常刷新后活动及归档订正欠账收敛，但转录未冻结，稳态与同名对照未通过。空来源索引和非空来源空追加同步账本的稳态修复均有消费方隔离回归记录；冻结输入且保留来源身份与归属输入的环境尚未核实，全库复验未启动。WSL 完整首轮、DSH 宿主联合验收仍独立待验；消费方原始证据留在各自仓库。
 
 ## 执行顺序
 
 | 顺序 / 触发条件 | 任务 | 完成判据与责任 |
 | --- | --- | --- |
-| **下一步 · [等消费方]** | C：验收 Remote SSH 存量订正 | 依据[四类消费影响](remote-ssh-attribution.md#四类消费影响)适配并核实实际运行构建。在固定副本走同一正常刷新入口核对活动 SSH、缺源归档与同名本机/WSL 对照，及无变化复跑幂等；未覆盖、读失败或水位不明仍列欠账，不算通过。再按授权决定真库操作。 |
-| 有目标运行构建和日志窗口 · [等消费方] | C / F：WSL 刷新完整首轮复验 | 核运行提交与 `sv-scan` / `sv-wsl` 实际输出，保留预算不足、积压和失败窗口；按[性能验收口径](refresh-performance.md#自然刷新验收口径)核阶段完整度与双确认。上一窗口曾有范围读取非零退出，后来自然恢复，不改判为通过。 |
-| 首轮证据表明确有成本 · [本仓] | C / F：评估冷 `.zst` 的跨端求长 | 新进程的长度缓存为空。先以 `compressed length/read/decode` 分开量出实际读与解码开销，确认是剩余瓶颈再另做合成 A/B；不凭 `bytes_read=0` 判定没读，也不把合成收益外推整轮。 |
+| **下一步 · [等消费方]** | C：Remote SSH 冻结输入复验 | 先核隔离环境保留归属输入，再用包含两项稳态修复的实际构建，按[双库验收判据](remote-ssh-attribution.md#消费方固定副本验收)完整刷新并对拍双库及同步账本。副本通过后仍须另行授权才能操作真库。 |
+| 有目标运行构建和日志窗口 · [等消费方] | C / F：WSL 刷新完整首轮复验 | 按[自然刷新验收口径](refresh-performance.md#自然刷新验收口径)核运行版本、实际诊断、阶段完整度和双确认。仅当首轮诊断证实冷 `.zst` 求长仍是瓶颈时，[本仓]再分别量实际读取与解码成本、做受控 A/B。 |
 | 需要交付对应平台或旧版本 · [本仓] | H：rc.2 剩余来源兼容矩阵 | `a1435f5` 的 Windows 隔离矩阵已完成；Linux 完整矩阵及旧 SDK 完整运行矩阵在对应交付要求明确后补齐。不能以本仓 Rust 测试或 Unix 进程组单项核验替代，见[候选验证](dsh-rc2-source-qualification.md)。 |
 | 宿主有隔离真实来源 · [等宿主与消费方] | H.4 / H.7：显式根与可信绑定联合验收 | 用真实宿主生成的持久父会话和继承临时性的子会话，核来源根、运行版本、血缘证据与临时排除结果；先验隔离目录，不把安装链或合成来源当联合验收，也不授予 Runtime 生产准入。 |
 | 独立 CLI 消费方明确需要新能力 · [本仓 + 人] | B：准备下一次 CLI 发布 | 固定要发的提交与消费判据，先试运行并核两端资产；批准后发布、回下载核验及装机。Rust 依赖升级不等新 CLI。 |
@@ -51,8 +50,8 @@
 
 ## C. 消费需求与性能
 
-- ~~历史项目根枚举（`TotalStore::distinct_project_roots`，[PR #3](https://github.com/Simon995/SessionVault/pull/3)）~~ ✅ `540ce6d`（加固提交 `e608a9a`）。在读事务快照内以 `PRAGMA main.table_info` 与 `EXPLAIN QUERY PLAN` 核验 `TEXT` 亲和列及覆盖索引双向范围下探（零 `unsafe`），不兼容索引、非文本亲和列与首行前 `SQLITE_ERROR` 直接回退范围 `DISTINCT`（并丢弃失效缓存项），忙锁不重试、中途步进保留部分结果。不改变 CLI / Rust 公开签名 / schema / discover。复现记录与合成对照见 [store-metadata.md](store-metadata.md#历史项目根枚举)；不替代消费方整轮刷新验收。
-- ~~Windows Antigravity CLI 只读首版~~ ✅ `0cecdbfda52d`。状态保护、UUID 准入、坏正文冻结、专属绑定、摘要并发、定向 WSL 隔离、写者发现范围、专属游标和旧归属告警已验证；`Cursor` 保持原公共字段（双指纹收进 `content_hash` 的 `agv1:` 格式），沙箱实测 QuotaBar 仅剩 `SourceType::AntigravityCli` 1 处穷举匹配，补 1 行后全目标检查与 119 项桥接/索引单测通过。契约与四类消费影响见 [antigravity-cli.md](antigravity-cli.md#证据与消费影响)；消费方按需升级指针并自行适配。
+- ~~历史项目根枚举（`TotalStore::distinct_project_roots`）~~ ✅ `540ce6d`（加固 `e608a9a`）。读快照内核验 SQLite 计划后才用递归跳重，兼容回退保留；不改 CLI、Rust 公开签名、schema 或 discover。[选路、回退与合成对照](store-metadata.md#历史项目根枚举)不替代整轮刷新验收。
+- ~~Windows Antigravity CLI 只读首版~~ ✅ `0cecdbfda52d`。仅显式发现与扫描，不写总库；`Cursor` 保持原公开字段，`SourceType` 有枚举扩展。[回归与四类消费影响](antigravity-cli.md#证据与消费影响)在来源契约维护。
 - ~~Remote SSH 项目归属与隔离回归~~ ✅ `8602d5128796`。本机与远端归属隔离，已验证显式登记远端根的扫描及旧 revision 的未变字节重投影。消费方适配和真实来源验收见执行顺序。
 - ~~发现阶段批量、逻辑压缩来源、按根重算、WSL 压缩长度身份缓存~~ ✅ 已交付（`c337c6d` / `6189b16` / `cbffc71` / `d92442f`）。历史样本与消费验收见快照 C 节；进程缓存并不免除重启后的首次求长度。
 - ~~`stores` / 单库 `pull` 窄元数据查询~~ ✅ `29beb8d`，已随 `v2026.11.11.1` 发布。合成 SQL 测量与命令时限的区别见 [store-metadata.md](store-metadata.md)；生产时限由消费方复验。

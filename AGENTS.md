@@ -43,7 +43,7 @@ SessionVault 是多个编程 agent 会话的摄取内核与加密总库（Rust c
 
 - 本仓的测试只证明本仓自洽。动 `pub` 项前问「另一个消费者编不编得过」，能编就去那个仓编一次，编不了就明说没验。
 - 优先只加不删、不改签名。给公开结构体加字段：字面量构造会编不过，逐字段读取会安静少报一格；收紧 `#[cfg(feature)]` 等于删。
-- 不替消费方 bump 它们的子模块指针。
+- 不替消费方 bump 它们的子模块指针；源码推送、实际运行构建、独立 CLI 发版和消费验收分开报。固定双库副本不等于输入已冻结；验收判据见 `docs/remote-ssh-attribution.md`，当前状态只看 `docs/backlog.md`。
 - 运行时会有不止一份 svault 同时打开同一个总库（`<data_local_dir>/svault/total_store.db`），子模块指针拦不住。写入类打开都跑 `migrate()`；只读子命令与 `open_existing` 走 `TotalStore::open_read_only`（不建库、不迁移，库缺表列时报 `SchemaBehind`），新的读路径也必须走它。
 - 控制面会话绑定（`SessionBindingRegistry`）存于 `store_meta['session_bindings_json']` 与同目录 `session_bindings.json`，扫描与 `TotalStore::apply_projection_if` 双层执行同一三态准入（`PersistentAllowed` / `TemporaryExcluded` / `UnknownHold`），不加表列。
 - 多机（`docs/linux-replica.md`）：每台只写自己的库，副本目录 `<data_local_dir>/svault/replicas/<store_id>.db` 只读；合读走 `--all-stores`，挑哪份只看内容与 `store_id`、不看哪个是本机；删除跨库传播走 `erasures` / `adopt-erasures`。

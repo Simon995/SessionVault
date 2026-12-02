@@ -797,8 +797,11 @@ const PROJECT_ROOTS_TABLE_INFO_SQL: &str = "PRAGMA main.table_info('raw_events')
 // Seek to the next greater value instead of visiting each event's index entry.
 // Require the index: without a range seek on both subqueries, recursion would
 // scan the index once per distinct root. In SQLite storage-class order, every
-// TEXT value is strictly less than X'', stopping before trailing BLOBs.
-const DISTINCT_PROJECT_ROOTS_SQL: &str = r#"
+// TEXT value is strictly less than X'', stopping before trailing BLOBs. Use the
+// same literal for execution and plan inspection so they cannot drift apart.
+macro_rules! distinct_project_roots_sql {
+    () => {
+        r#"
 WITH RECURSIVE roots(project_root) AS (
     SELECT MIN(project_root) FROM main.raw_events INDEXED BY idx_raw_events_project
     WHERE project_root > '' AND project_root < X''
@@ -808,19 +811,12 @@ WITH RECURSIVE roots(project_root) AS (
     FROM roots WHERE roots.project_root IS NOT NULL
 )
 SELECT project_root FROM roots WHERE project_root IS NOT NULL
-"#;
-const EXPLAIN_DISTINCT_PROJECT_ROOTS_SQL: &str = r#"
-EXPLAIN QUERY PLAN
-WITH RECURSIVE roots(project_root) AS (
-    SELECT MIN(project_root) FROM main.raw_events INDEXED BY idx_raw_events_project
-    WHERE project_root > '' AND project_root < X''
-    UNION ALL
-    SELECT (SELECT MIN(e.project_root) FROM main.raw_events e INDEXED BY idx_raw_events_project
-            WHERE e.project_root > roots.project_root AND e.project_root < X'')
-    FROM roots WHERE roots.project_root IS NOT NULL
-)
-SELECT project_root FROM roots WHERE project_root IS NOT NULL
-"#;
+"#
+    };
+}
+const DISTINCT_PROJECT_ROOTS_SQL: &str = distinct_project_roots_sql!();
+const EXPLAIN_DISTINCT_PROJECT_ROOTS_SQL: &str =
+    concat!("\nEXPLAIN QUERY PLAN", distinct_project_roots_sql!());
 const DISTINCT_PROJECT_ROOTS_FALLBACK_SQL: &str =
     "SELECT DISTINCT project_root FROM main.raw_events WHERE project_root > '' AND project_root < X''";
 
@@ -835,6 +831,25 @@ impl<'a> PinnedReadSnapshot<'a> {
         Ok(Self(tx))
     }
 
+    fn project_roots(&self) -> Vec<String> {
+        match self.can_seek_project_roots() {
+            Ok(true) => {
+                let outcome = read_project_roots(self.0, DISTINCT_PROJECT_ROOTS_SQL);
+                if !outcome.is_initial_sql_error() {
+                    return finish_project_roots("read", outcome);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err));
+            }
+        }
+        finish_project_roots(
+            "fallback",
+            read_project_roots(self.0, DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
+        )
+    }
+
     fn can_seek_project_roots(&self) -> rusqlite::Result<bool> {
         // Non-TEXT column affinity (e.g. NUMERIC/INTEGER) can coerce a numeric
         // TEXT key into a number during `e.project_root > roots.project_root`,
@@ -843,8 +858,8 @@ impl<'a> PinnedReadSnapshot<'a> {
             return Ok(false);
         }
         // Verify SQLite plans a covering-index range seek for both the anchor
-        // and recursive step; partial indexes, composite indexes, expression
-        // indexes, and collation mismatches fall back instead of O(K * N).
+        // and recursive step. An incompatible same-name index is not a reason
+        // to run an O(K * N) recursive scan.
         let mut stmt = match self.0.prepare(EXPLAIN_DISTINCT_PROJECT_ROOTS_SQL) {
             Ok(stmt) => stmt,
             Err(err) if is_sqlite_query_error(&err) => return Ok(false),
@@ -897,38 +912,41 @@ enum RootQueryOutcome {
     FailedBeforeFirstRow(rusqlite::Error),
 }
 
+impl RootQueryOutcome {
+    fn is_initial_sql_error(&self) -> bool {
+        matches!(self, Self::FailedBeforeFirstRow(err) if is_sqlite_query_error(err))
+    }
+}
+
 fn read_project_roots(conn: &Connection, sql: &str) -> RootQueryOutcome {
     let mut stmt = match conn.prepare_cached(sql) {
         Ok(stmt) => stmt,
         Err(err) => return RootQueryOutcome::FailedBeforeFirstRow(err),
     };
-    let mut roots = Vec::new();
-    let mut saw_row = false;
+    // Some, even if empty, means SQLite produced at least one row.
+    let mut roots = None;
     let outcome = match stmt.query([]) {
         Err(err) => RootQueryOutcome::FailedBeforeFirstRow(err),
         Ok(mut rows) => loop {
             match rows.next() {
                 Ok(Some(row)) => {
-                    saw_row = true;
+                    let roots = roots.get_or_insert_with(Vec::new);
                     if let Ok(root) = row.get(0) {
                         roots.push(root);
                     }
                 }
-                Ok(None) => break RootQueryOutcome::Complete(roots),
+                Ok(None) => break RootQueryOutcome::Complete(roots.unwrap_or_default()),
                 Err(err) => {
-                    break if saw_row {
-                        RootQueryOutcome::Partial(roots, err)
-                    } else {
-                        RootQueryOutcome::FailedBeforeFirstRow(err)
+                    break match roots {
+                        Some(roots) => RootQueryOutcome::Partial(roots, err),
+                        None => RootQueryOutcome::FailedBeforeFirstRow(err),
                     };
                 }
             }
         },
     };
-    if let RootQueryOutcome::FailedBeforeFirstRow(ref err) = outcome {
-        if is_sqlite_query_error(err) {
-            stmt.discard();
-        }
+    if outcome.is_initial_sql_error() {
+        stmt.discard();
     }
     outcome
 }
@@ -2942,16 +2960,11 @@ impl TotalStore {
         .unwrap_or(0)
     }
 
-    /// 库里出现过的所有 `project_root` 取值 —— **发现的候选清单**。
+    /// 枚举保留事件中非空的文本 `project_root` 候选，不限于当前投影。
     ///
-    /// 归属只认注册表，而注册表要有东西才认得出来；这些历史取值就是「人在哪些目录
-    /// 里工作过」的全部记录，是发现的天然起点。
-    ///
-    /// ⚠️ 它们**不是**项目根 —— 恰恰相反，其中大多是子目录（同一个项目被记成 11 个
-    /// `project_root` 正是本 ADR 的症状）。发现侧要对每一条上溯到真正的根。
-    ///
-    /// 🔴 **查询失败不阻塞摄取**：保留已读到的候选，单条坏值只跳过该条。
-    /// 尚未读到根时发生失败，仍按既有接口返回空（与 [`Self::register_project_root`] 同一条）。
+    /// 候选可能指向项目子目录，不代表已经登记或探明的项目根。
+    /// 查询失败不阻塞摄取：跳过单条坏值，步进失败时保留已解码的候选。
+    /// 未能读取到任何候选也可能返回空；空向量不证明库中没有历史候选。
     pub fn distinct_project_roots(&self) -> Vec<String> {
         let Ok(mut conn) = self.conn.lock() else {
             return Vec::new();
@@ -2968,22 +2981,7 @@ impl TotalStore {
                 return finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err));
             }
         };
-        match snapshot.can_seek_project_roots() {
-            Ok(true) => match read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_SQL) {
-                RootQueryOutcome::FailedBeforeFirstRow(err) if is_sqlite_query_error(&err) => {
-                    finish_project_roots(
-                        "fallback",
-                        read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
-                    )
-                }
-                outcome => finish_project_roots("read", outcome),
-            },
-            Ok(false) => finish_project_roots(
-                "fallback",
-                read_project_roots(snapshot.0, DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
-            ),
-            Err(err) => finish_project_roots("read", RootQueryOutcome::FailedBeforeFirstRow(err)),
-        }
+        snapshot.project_roots()
     }
 
     /// 记下一次「没探到根」的结果（`none` = 确认没有，`unreachable` = 没问成）。
@@ -8803,25 +8801,39 @@ mod tests {
         .unwrap();
     }
 
-    // Counts cached statements executed by the public method after resetting
-    // pre-warmed counters, plus an uncached DISTINCT control.
-    fn measure_project_roots(store: &TotalStore) -> (Vec<String>, i32, i32, i32) {
+    fn reset_project_root_vm_steps(conn: &Connection) -> (i32, i32) {
         use rusqlite::StatementStatus::VmStep;
-        let reset = |conn: &Connection| {
-            let steps = |sql| {
-                conn.prepare_cached(sql)
-                    .ok()
-                    .map_or(0, |stmt| stmt.reset_status(VmStep))
-            };
-            (
-                steps(DISTINCT_PROJECT_ROOTS_SQL),
-                steps(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
-            )
+        let steps = |sql| {
+            conn.prepare_cached(sql)
+                .ok()
+                .map_or(0, |stmt| stmt.reset_status(VmStep))
         };
-        reset(&store.conn.lock().unwrap());
+        (
+            steps(DISTINCT_PROJECT_ROOTS_SQL),
+            steps(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL),
+        )
+    }
+
+    // Warm the cache and reset both counters before the public call.
+    fn measure_project_roots(store: &TotalStore) -> (Vec<String>, i32, i32, i32) {
+        reset_project_root_vm_steps(&store.conn.lock().unwrap());
+        measure_project_roots_with_current_cache(store)
+    }
+
+    // Nothing calls prepare_cached between the flush and the public call.
+    fn measure_project_roots_cold(store: &TotalStore) -> (Vec<String>, i32, i32) {
+        store.conn.lock().unwrap().flush_prepared_statement_cache();
+        let (roots, seek, linear, _) = measure_project_roots_with_current_cache(store);
+        (roots, seek, linear)
+    }
+
+    fn measure_project_roots_with_current_cache(
+        store: &TotalStore,
+    ) -> (Vec<String>, i32, i32, i32) {
+        use rusqlite::StatementStatus::VmStep;
         let mut roots = store.distinct_project_roots();
         let conn = store.conn.lock().unwrap();
-        let (seek, linear) = reset(&conn);
+        let (seek, linear) = reset_project_root_vm_steps(&conn);
         let mut stmt = conn.prepare(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap();
         let mut expected = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -8832,32 +8844,6 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(roots, expected);
         (roots, seek, linear, stmt.get_status(VmStep))
-    }
-
-    // Runs the public method with an empty statement cache (no prepare_cached
-    // before the call) and then inspects which cached statement actually ran.
-    fn measure_project_roots_cold(store: &TotalStore) -> (Vec<String>, i32, i32) {
-        use rusqlite::StatementStatus::VmStep;
-        store.conn.lock().unwrap().flush_prepared_statement_cache();
-        let mut roots = store.distinct_project_roots();
-        let conn = store.conn.lock().unwrap();
-        let steps = |sql| {
-            conn.prepare_cached(sql)
-                .ok()
-                .map_or(0, |stmt| stmt.reset_status(VmStep))
-        };
-        let seek = steps(DISTINCT_PROJECT_ROOTS_SQL);
-        let linear = steps(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL);
-        let mut stmt = conn.prepare(DISTINCT_PROJECT_ROOTS_FALLBACK_SQL).unwrap();
-        let mut expected = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
-        roots.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(roots, expected);
-        (roots, seek, linear)
     }
 
     #[test]
@@ -9292,9 +9278,11 @@ mod tests {
             .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
             .unwrap();
         assert_eq!(journal, "delete");
+        seed_project_root_distribution(&writer, 1, 0);
         let store =
             TotalStore::open_read_only_with_key(&path, StoreKey::from_bytes([7; 32])).unwrap();
-        assert!(store.distinct_project_roots().is_empty());
+        let expected = ["/repo/000001"];
+        assert_eq!(store.distinct_project_roots(), expected);
         store
             .conn
             .lock()
@@ -9324,6 +9312,8 @@ mod tests {
         let cold_calls = BUSY_CALLS.with(|calls| calls.replace(0));
 
         writer.execute_batch("ROLLBACK").unwrap();
+        // Empty results under the lock did not mean the history was empty.
+        assert_eq!(store.distinct_project_roots(), expected);
         drop(store);
         drop(writer);
         std::fs::remove_dir_all(dir).unwrap();
