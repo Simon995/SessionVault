@@ -45,6 +45,12 @@ struct Cli {
 enum Command {
     /// 发现本机内置 provider 的来源清单（不读内容）。
     Discover,
+    /// 预检明确登记的 DSH 项目会话父目录，只枚举、选代，不读会话正文或开库。
+    DshPreflight {
+        /// 同一 owner/host 的已核验项目及其绝对会话父目录（可重复）。
+        #[arg(long = "project-root", required = true, value_name = "PROJECT=ABSOLUTE_PATH", value_parser = parse_dsh_project_root)]
+        project_roots: Vec<session_vault::dsh_provider::DshProjectRoot>,
+    },
     /// 一轮增量扫描。游标默认持久化到状态文件，跨运行续扫（真正增量）。
     ///
     /// 默认**只吐 NDJSON 事件流、不写总库**。带 `--write-store` 才写 —— 见该参数。
@@ -513,6 +519,9 @@ impl From<ProfileArg> for Profile {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Out<'a> {
+    DshPreflight {
+        projects: &'a [session_vault::dsh_provider::DshProjectPreflight],
+    },
     /// discover 产物。枚举直接 serde 序列化为稳定 snake_case（`claude_code` 等），
     /// 与 `RawEvent` 的序列化一致——不再用 `{:?}` Debug 输出 Rust 变体名。
     Source {
@@ -1125,6 +1134,7 @@ fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
         Command::Discover => run_discover(),
+        Command::DshPreflight { project_roots } => run_dsh_preflight(&project_roots),
         #[cfg(feature = "store")]
         Command::ScanAll {
             profile,
@@ -1335,6 +1345,44 @@ fn emit(out: &Out) {
     match serde_json::to_string(out) {
         Ok(s) => println!("{s}"),
         Err(e) => log::error!(target: tag::CLI, "serialize failed: {e}"),
+    }
+}
+
+fn parse_dsh_project_root(
+    value: &str,
+) -> Result<session_vault::dsh_provider::DshProjectRoot, String> {
+    let (project, root) = value
+        .split_once('=')
+        .filter(|(project, root)| !project.is_empty() && !root.is_empty())
+        .ok_or_else(|| "expected PROJECT=ABSOLUTE_PATH".to_string())?;
+    Ok(session_vault::dsh_provider::DshProjectRoot {
+        project: project.to_string(),
+        sessions_root: PathBuf::from(root),
+    })
+}
+
+fn run_dsh_preflight(roots: &[session_vault::dsh_provider::DshProjectRoot]) -> i32 {
+    use session_vault::dsh_provider::preflight_project_roots;
+
+    let projects =
+        match preflight_project_roots(roots, session_vault::deadline::Deadline::unbounded()) {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("DSH preflight blocked: {error}");
+                return 1;
+            }
+        };
+    match serde_json::to_string(&Out::DshPreflight {
+        projects: &projects,
+    }) {
+        Ok(record) => {
+            println!("{record}");
+            0
+        }
+        Err(error) => {
+            eprintln!("DSH preflight serialization failed: {error}");
+            1
+        }
     }
 }
 

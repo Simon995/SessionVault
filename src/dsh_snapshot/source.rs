@@ -78,6 +78,25 @@ fn select_generation_internal(
     session_dir: &Path,
     expected_compression: Option<Compression>,
 ) -> Result<(SelectedGeneration, Compression), Blocked> {
+    select_generation_with_entries(session_dir, expected_compression, false)
+}
+
+fn directory_entries(
+    dir: &Path,
+    plain: bool,
+) -> Probed<Vec<Result<probe::EntryFacts, probe::ProbeError>>> {
+    if plain {
+        probe::read_plain_dir_entries(dir)
+    } else {
+        probe::read_dir_entries(dir, Some(dir))
+    }
+}
+
+fn select_generation_with_entries(
+    session_dir: &Path,
+    expected_compression: Option<Compression>,
+    plain: bool,
+) -> Result<(SelectedGeneration, Compression), Blocked> {
     if !session_dir.is_absolute() {
         return Err(Blocked::Unavailable("session_directory_not_absolute"));
     }
@@ -89,7 +108,7 @@ fn select_generation_internal(
         Probed::Absent => return Err(Blocked::Unavailable("session_directory_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("session_directory_unverified")),
     }
-    let entries = match probe::read_dir_entries(session_dir, Some(session_dir)) {
+    let entries = match directory_entries(session_dir, plain) {
         Probed::Found(entries) => entries,
         Probed::Absent => return Err(Blocked::Changed("selection_lost")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("directory_entries_unverified")),
@@ -203,6 +222,29 @@ pub fn discover_dsh_sessions_in_root(
     sessions_root: &Path,
     expected_compression: Option<Compression>,
 ) -> Result<DshRootDiscoveryReport, Blocked> {
+    discover_dsh_sessions(sessions_root, expected_compression, None)
+}
+
+pub(crate) fn discover_dsh_sessions_for_preflight(
+    sessions_root: &Path,
+    deadline: Deadline,
+) -> Result<DshRootDiscoveryReport, Blocked> {
+    discover_dsh_sessions(sessions_root, None, Some(deadline))
+}
+
+fn discover_dsh_sessions(
+    sessions_root: &Path,
+    expected_compression: Option<Compression>,
+    preflight: Option<Deadline>,
+) -> Result<DshRootDiscoveryReport, Blocked> {
+    let check_budget = || {
+        if preflight.as_ref().is_some_and(Deadline::expired) {
+            Err(Blocked::Unavailable("preflight_deadline_exhausted"))
+        } else {
+            Ok(())
+        }
+    };
+    check_budget()?;
     if !sessions_root.is_absolute() {
         return Err(Blocked::Unavailable("sessions_root_not_absolute"));
     }
@@ -214,7 +256,7 @@ pub fn discover_dsh_sessions_in_root(
         Probed::Absent => return Err(Blocked::Unavailable("sessions_root_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("sessions_root_unverified")),
     }
-    let raw_entries = match probe::read_dir_entries(sessions_root, Some(sessions_root)) {
+    let raw_entries = match directory_entries(sessions_root, preflight.is_some()) {
         Probed::Found(entries) => entries,
         Probed::Absent => return Err(Blocked::Unavailable("sessions_root_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("sessions_root_entries_unverified")),
@@ -222,8 +264,12 @@ pub fn discover_dsh_sessions_in_root(
 
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     for item in raw_entries {
+        check_budget()?;
         let entry = item.map_err(|_| Blocked::Unavailable("sessions_root_entry_unverified"))?;
         let Some(name) = entry.file_name.to_str() else {
+            if preflight.is_some() {
+                return Err(Blocked::Unavailable("session_name_not_utf8"));
+            }
             continue;
         };
         match entry.kind {
@@ -244,7 +290,10 @@ pub fn discover_dsh_sessions_in_root(
     let mut blocked_count = 0usize;
 
     for (dir_name, session_dir) in subdirs {
-        let outcome = match select_generation_internal(&session_dir, expected_compression) {
+        check_budget()?;
+        let selected =
+            select_generation_with_entries(&session_dir, expected_compression, preflight.is_some());
+        let outcome = match selected {
             Ok((selected, compression)) => {
                 ready_v4_count += 1;
                 DshDiscoveredSessionStatus::ReadyV4 {
@@ -266,6 +315,7 @@ pub fn discover_dsh_sessions_in_root(
         });
     }
 
+    check_budget()?;
     Ok(DshRootDiscoveryReport {
         sessions_root: sessions_root.to_path_buf(),
         entries,

@@ -15,6 +15,11 @@ use crate::dsh_snapshot::dsh_sessions_root_from_env;
 use crate::probe::{self, FileKind, Probed, RealEntryKind};
 use crate::rawevent::{SourceLocation, SourceMode, SourceType};
 
+mod preflight;
+pub use preflight::{
+    preflight_project_roots, DshPreflightError, DshProjectPreflight, DshProjectRoot,
+};
+
 pub(crate) const PROVIDER_NAME: &str = "DeepSeek Harness";
 
 pub(crate) fn descriptor() -> ProviderDescriptor {
@@ -340,11 +345,36 @@ mod tests {
         expected.sort();
         assert_eq!(
             sources
-                .into_iter()
-                .map(|source| source.path)
+                .iter()
+                .map(|source| &source.path)
                 .collect::<Vec<_>>(),
-            expected
+            expected.iter().collect::<Vec<_>>()
         );
+        let roots = [DshProjectRoot {
+            project: "fixture".to_string(),
+            sessions_root: root.clone(),
+        }];
+        let preflight = preflight_project_roots(&roots, Deadline::unbounded()).unwrap();
+        let registered = &preflight[0].discovery;
+        assert_eq!(registered.ready_v4_count, 1);
+        assert_eq!(registered.blocked_count, 3);
+        assert_eq!(
+            registered
+                .entries
+                .iter()
+                .map(|entry| entry.session_dir.as_os_str())
+                .collect::<Vec<_>>(),
+            sources
+                .iter()
+                .map(|source| source.path.as_os_str())
+                .collect::<Vec<_>>(),
+            "候选叶路径的原始拼写须与旧发现一致"
+        );
+        let expired = Deadline::after(std::time::Duration::ZERO);
+        assert!(matches!(
+            preflight_project_roots(&roots, expired),
+            Err(DshPreflightError::DeadlineExhausted)
+        ));
         let artifact = descriptor().artifacts.remove(0);
         assert_eq!(
             crate::discover::collect_artifact_files(&root, &artifact.glob, artifact.recursive),

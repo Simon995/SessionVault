@@ -453,10 +453,26 @@ pub struct EntryFacts {
 /// 🔴 **逐条目的错误也保留**：`read_dir` 成功之后每个条目仍可能失败，
 /// 而 `.flatten()` 会把它们静默丢掉（`memory/sources.rs` 曾经就是）。
 /// 返回 `Vec<Result<EntryFacts, ProbeError>>` 让调用方**看得见**每一条。
-#[allow(clippy::disallowed_methods)]
 pub fn read_dir_entries(
     path: &Path,
     anchor_root: Option<&Path>,
+) -> Probed<Vec<Result<EntryFacts, ProbeError>>> {
+    read_dir_entries_impl(path, anchor_root, false)
+}
+
+/// 受限发现用：将链接和 Windows 重解析点视为逐条目探测失败，不跟随它们。
+pub(crate) fn read_plain_dir_entries(path: &Path) -> Probed<Vec<Result<EntryFacts, ProbeError>>> {
+    if let Err(error) = check_plain_directory(path) {
+        return Probed::Unknown(ProbeError::new(path, error));
+    }
+    read_dir_entries_impl(path, Some(path), true)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read_dir_entries_impl(
+    path: &Path,
+    anchor_root: Option<&Path>,
+    plain: bool,
 ) -> Probed<Vec<Result<EntryFacts, ProbeError>>> {
     match std::fs::read_dir(path) {
         Ok(it) => Probed::Found(
@@ -464,7 +480,13 @@ pub fn read_dir_entries(
                 Ok(entry) => Ok(EntryFacts {
                     file_name: entry.file_name(),
                     path: entry.path(),
-                    kind: match entry.file_type() {
+                    kind: match if plain {
+                        // DirEntry::metadata 不跟随符号链接；在 Windows 上检查原始属性，
+                        // 不把所有重解析点都当成 Rust 已识别的 symlink 类型。
+                        entry.metadata().and_then(|meta| plain_file_type(&meta))
+                    } else {
+                        entry.file_type()
+                    } {
                         Ok(t) if t.is_file() => Probed::Found(FileKind::File),
                         Ok(t) if t.is_dir() => Probed::Found(FileKind::Dir),
                         Ok(_) => Probed::Found(FileKind::Other),
@@ -634,6 +656,50 @@ pub fn lstat_entry(path: &Path, anchor_root: Option<&Path>) -> Probed<RealEntryK
     }
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+fn plain_file_type(meta: &std::fs::Metadata) -> std::io::Result<std::fs::FileType> {
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+
+    let ty = meta.file_type();
+    #[cfg(windows)]
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("reparse point"));
+    }
+    if ty.is_symlink() {
+        return Err(std::io::Error::other("symbolic link"));
+    }
+    Ok(ty)
+}
+
+/// 核对已存在目录的每一段，不先解析链接再反推目录合法。返回解析路径只供身份对照，
+/// 不替换调用方的来源路径拼写。仅适用于预检，不提供对并发路径替换的句柄级隔离。
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn resolve_plain_directory(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    check_plain_directory(path)?;
+    std::fs::canonicalize(path)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn check_plain_directory(path: &Path) -> std::io::Result<()> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::other("not an absolute directory"));
+    }
+    let parts: Vec<_> = path
+        .ancestors()
+        .take_while(|part| part.is_absolute())
+        .collect();
+    for part in parts.into_iter().rev() {
+        let meta = std::fs::symlink_metadata(part)?;
+        if !plain_file_type(&meta)?.is_dir() {
+            return Err(std::io::Error::other("not a directory"));
+        }
+    }
+    Ok(())
+}
+
 /// 只读持有普通文件，阻止其他 Windows 句柄写入、删除或替换它。
 /// 已有写句柄时返回错误，即使该句柄当前没有写入。
 #[cfg(all(windows, feature = "store"))]
@@ -643,7 +709,6 @@ pub(crate) fn pin_windows_file_against_writes(path: &Path) -> std::io::Result<st
 
     const FILE_SHARE_READ: u32 = 1;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)

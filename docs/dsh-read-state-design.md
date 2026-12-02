@@ -338,6 +338,20 @@ Windows 与 WSL Linux 实跑 [verify-dsh-rust-normalize-store.mjs](../scripts/ve
 
 库回归覆盖关闭 turn 后条数不变、绑定加入与移除、绑定变化与原生追加同轮发生时的公共全读指纹、凭据缺失、读取领先入库、历史目标重访、过期 Reparse、同头追加漂移及墓碑过滤；正式 CLI 矩阵另覆盖共用游标被旧写者抹掉凭据、A→B→A、未压缩与 zstd 双向切换，以及先流式读取再写入追加 / 改写内容。
 
+### 显式多项目预检（源码候选，未发布）
+
+`dsh_provider::preflight_project_roots` 和 `svault dsh-preflight` 只接收同一 owner/host 下由宿主核验的显式项目会话父目录，不从环境变量、默认 DSH 目录或通用发现补根。项目、DSH 实例与 owner/host 的对应由宿主确认；这个入口不授予访问权限。
+
+```sh
+svault dsh-preflight --project-root "project-a=/abs/sessions/project-a" --project-root "project-b=/abs/sessions/project-b"
+```
+
+Windows 使用普通绝对盘符路径；不接 UNC、WSL 或设备命名空间。根和祖先必须是非链接目录，Windows 同样拒绝重解析点。同一项目、同一拼写的登记可去重；冲突别名、父子重叠或无法完整枚举的根让整批失败，不输出部分清单。目录解析结果只用于比较，`session_dir` 保留原逻辑叶路径；既有来源不应换路径拼写或据目录名重新绑定，移动目录也不自动迁移身份。
+
+CLI 成功时输出一条 `kind=dsh_preflight` 的 NDJSON 记录，每个项目包含 `entries`、`ready_v4_count` 和 `blocked_count`；CLI 退出 `1` 表示预检未完成，参数错误退出 `2`。`ready_v4` 仅表示元数据选代成功，即使文件内容无效也不等于可捕获。叶的选代失败留在 `blocked`，不能理解成该来源已删除。预检仅列目录和观察工件元数据，不读会话正文，不启动原生运行时，不读绑定、游标或总库，也不写任何这些状态。
+
+该入口不是对并发路径替换的句柄级隔离。正式捕获仍需宿主提供正文读取前的精确授权、捕获时的原生会话头核验及提交前的授权复核；当前预检不接这些流程。既有 `discover`、`scan-all`、单根环境变量和排除通用 JSONL 的规则均不变。
+
 ## 15. H.7 兼容验收与升级边界
 
 2026-11-10，在项目内合成来源、独立状态文件、测试总库与显式文件钥匙上运行 [verify-dsh-provider-compat.mjs](../scripts/verify-dsh-provider-compat.mjs)。未读取或改写真库、未覆盖已安装 CLI；旧版取正式发布 `v2026.11.09.1`（`ccfbdca66e7f`）。结论是**有限兼容**，不能把“能反序列化”和“重写仍保真”合成一个通过标志。
