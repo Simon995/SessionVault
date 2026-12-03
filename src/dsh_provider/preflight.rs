@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::deadline::Deadline;
 use crate::dsh_snapshot::{
-    list_dsh_session_dirs, select_dsh_session_dirs, Blocked, DshRootDiscoveryReport,
+    list_dsh_session_dirs, select_dsh_session_dirs, Blocked, DiscoveryMode, DshRootDiscoveryReport,
 };
 use crate::probe;
 
@@ -134,8 +134,9 @@ pub fn preflight_project_roots(
     roots.sort_unstable_by(|a, b| a.sessions_root.cmp(&b.sessions_root));
     let mut batches = Vec::with_capacity(roots.len());
     let mut seen = BTreeMap::new();
+    let mode = DiscoveryMode::Preflight(deadline);
     for root in roots {
-        let subdirs = list_dsh_session_dirs(&root.sessions_root, Some(deadline))
+        let subdirs = list_dsh_session_dirs(&root.sessions_root, mode)
             .map_err(|reason| discovery_error(&root.sessions_root, reason))?;
         for (_, path) in &subdirs {
             if deadline.expired() {
@@ -173,9 +174,8 @@ pub fn preflight_project_roots(
     batches
         .into_iter()
         .map(|(root, subdirs)| {
-            let discovery =
-                select_dsh_session_dirs(&root.sessions_root, subdirs, None, Some(deadline))
-                    .map_err(|reason| discovery_error(&root.sessions_root, reason))?;
+            let discovery = select_dsh_session_dirs(&root.sessions_root, subdirs, None, mode)
+                .map_err(|reason| discovery_error(&root.sessions_root, reason))?;
             Ok(DshProjectPreflight {
                 project: root.project.clone(),
                 discovery,

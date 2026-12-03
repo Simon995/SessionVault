@@ -103,3 +103,7 @@ node scripts/verify-dsh-rc2-qualification.mjs --dsh-package <absolute-package-js
 物理/来源证据继续断言 `production_advance_permit: false`，没有放宽捕获、语义或提交门。合成持久化通过不等于真实宿主来源的授权、原子快照或生产准入通过。
 
 Linux 完整验收矩阵、远端、真实 Host/UI、真实模型与真库兼容均未验；WSL 仅单独核验新增的 Unix 进程组超时路径，未做跨系统写入。旧 SDK 的完整运行时矩阵仍未复跑。源码后续已推送，但上述实验没有执行发布或安装；不要将后续交付状态回填成当时已经验证。
+
+## 2026-12-03 本地证据归档
+
+归档 `target/rc2-qualification-archive-a1435f5/` 包含旧工作树的 `Cargo.lock`、普通文件和逐项 SHA-256 清单；最终 `status.json` 与上文固定的 snapshot binary 均在。夹具的 12 个 NTFS junction 指向工作树外，只将链接记录写入清单，不跟随或复制目标。归档不构成独立可复跑的外部依赖闭包；原工作树与分支保留。清单含本机链接目标，不入库、不公开。

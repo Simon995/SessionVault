@@ -62,7 +62,12 @@ pub fn select_generation(
     session_dir: &Path,
     expected_compression: Compression,
 ) -> Result<SelectedGeneration, Blocked> {
-    select_generation_internal(session_dir, Some(expected_compression)).map(|(sel, _)| sel)
+    select_generation_in(
+        session_dir,
+        Some(expected_compression),
+        DiscoveryMode::Standard,
+    )
+    .map(|(sel, _)| sel)
 }
 
 /// 在显式会话目录上自动检测单一一致编码并按最高规范代选择物理日志；
@@ -71,31 +76,40 @@ pub fn select_generation(
 pub fn select_generation_auto_compression(
     session_dir: &Path,
 ) -> Result<(SelectedGeneration, Compression), Blocked> {
-    select_generation_internal(session_dir, None)
+    select_generation_in(session_dir, None, DiscoveryMode::Standard)
 }
 
-fn select_generation_internal(
-    session_dir: &Path,
-    expected_compression: Option<Compression>,
-) -> Result<(SelectedGeneration, Compression), Blocked> {
-    select_generation_with_entries(session_dir, expected_compression, false)
+#[derive(Clone, Copy)]
+pub(crate) enum DiscoveryMode {
+    Standard,
+    Preflight(Deadline),
 }
 
-fn directory_entries(
-    dir: &Path,
-    plain: bool,
-) -> Probed<Vec<Result<probe::EntryFacts, probe::ProbeError>>> {
-    if plain {
-        probe::read_plain_dir_entries(dir)
-    } else {
-        probe::read_dir_entries(dir, Some(dir))
+impl DiscoveryMode {
+    fn check_budget(self) -> Result<(), Blocked> {
+        match self {
+            Self::Preflight(deadline) if deadline.expired() => {
+                Err(Blocked::Unavailable("preflight_deadline_exhausted"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn directory_entries(
+        self,
+        dir: &Path,
+    ) -> Probed<Vec<Result<probe::EntryFacts, probe::ProbeError>>> {
+        match self {
+            Self::Standard => probe::read_dir_entries(dir, Some(dir)),
+            Self::Preflight(_) => probe::read_plain_dir_entries(dir),
+        }
     }
 }
 
-fn select_generation_with_entries(
+fn select_generation_in(
     session_dir: &Path,
     expected_compression: Option<Compression>,
-    plain: bool,
+    mode: DiscoveryMode,
 ) -> Result<(SelectedGeneration, Compression), Blocked> {
     if !session_dir.is_absolute() {
         return Err(Blocked::Unavailable("session_directory_not_absolute"));
@@ -108,7 +122,7 @@ fn select_generation_with_entries(
         Probed::Absent => return Err(Blocked::Unavailable("session_directory_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("session_directory_unverified")),
     }
-    let entries = match directory_entries(session_dir, plain) {
+    let entries = match mode.directory_entries(session_dir) {
         Probed::Found(entries) => entries,
         Probed::Absent => return Err(Blocked::Changed("selection_lost")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("directory_entries_unverified")),
@@ -222,24 +236,17 @@ pub fn discover_dsh_sessions_in_root(
     sessions_root: &Path,
     expected_compression: Option<Compression>,
 ) -> Result<DshRootDiscoveryReport, Blocked> {
-    let subdirs = list_dsh_session_dirs(sessions_root, None)?;
-    select_dsh_session_dirs(sessions_root, subdirs, expected_compression, None)
-}
-
-fn check_budget(preflight: Option<Deadline>) -> Result<(), Blocked> {
-    if preflight.as_ref().is_some_and(Deadline::expired) {
-        Err(Blocked::Unavailable("preflight_deadline_exhausted"))
-    } else {
-        Ok(())
-    }
+    let mode = DiscoveryMode::Standard;
+    let subdirs = list_dsh_session_dirs(sessions_root, mode)?;
+    select_dsh_session_dirs(sessions_root, subdirs, expected_compression, mode)
 }
 
 /// 只列直接会话叶，不打开叶目录或检查其中的工件。预检另做整批身份核对。
 pub(crate) fn list_dsh_session_dirs(
     sessions_root: &Path,
-    preflight: Option<Deadline>,
+    mode: DiscoveryMode,
 ) -> Result<Vec<(String, PathBuf)>, Blocked> {
-    check_budget(preflight)?;
+    mode.check_budget()?;
     if !sessions_root.is_absolute() {
         return Err(Blocked::Unavailable("sessions_root_not_absolute"));
     }
@@ -251,7 +258,7 @@ pub(crate) fn list_dsh_session_dirs(
         Probed::Absent => return Err(Blocked::Unavailable("sessions_root_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("sessions_root_unverified")),
     }
-    let raw_entries = match directory_entries(sessions_root, preflight.is_some()) {
+    let raw_entries = match mode.directory_entries(sessions_root) {
         Probed::Found(entries) => entries,
         Probed::Absent => return Err(Blocked::Unavailable("sessions_root_absent")),
         Probed::Unknown(_) => return Err(Blocked::Unavailable("sessions_root_entries_unverified")),
@@ -259,10 +266,10 @@ pub(crate) fn list_dsh_session_dirs(
 
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     for item in raw_entries {
-        check_budget(preflight)?;
+        mode.check_budget()?;
         let entry = item.map_err(|_| Blocked::Unavailable("sessions_root_entry_unverified"))?;
         let Some(name) = entry.file_name.to_str() else {
-            if preflight.is_some() {
+            if matches!(mode, DiscoveryMode::Preflight(_)) {
                 return Err(Blocked::Unavailable("session_name_not_utf8"));
             }
             continue;
@@ -271,7 +278,9 @@ pub(crate) fn list_dsh_session_dirs(
             Probed::Found(FileKind::Dir) => {
                 // 此时只有枚举返回的原始条目属性，还没用叶路径打开目录或选代。
                 #[cfg(windows)]
-                if preflight.is_some() && !probe::plain_windows_component(name) {
+                if matches!(mode, DiscoveryMode::Preflight(_))
+                    && !probe::plain_windows_component(name)
+                {
                     return Err(Blocked::Unavailable("session_name_has_path_alias"));
                 }
                 subdirs.push((name.to_string(), entry.path));
@@ -291,16 +300,14 @@ pub(crate) fn select_dsh_session_dirs(
     sessions_root: &Path,
     subdirs: Vec<(String, PathBuf)>,
     expected_compression: Option<Compression>,
-    preflight: Option<Deadline>,
+    mode: DiscoveryMode,
 ) -> Result<DshRootDiscoveryReport, Blocked> {
     let mut entries = Vec::with_capacity(subdirs.len());
     let mut ready_v4_count = 0usize;
-    let mut blocked_count = 0usize;
 
     for (dir_name, session_dir) in subdirs {
-        check_budget(preflight)?;
-        let selected =
-            select_generation_with_entries(&session_dir, expected_compression, preflight.is_some());
+        mode.check_budget()?;
+        let selected = select_generation_in(&session_dir, expected_compression, mode);
         let outcome = match selected {
             Ok((selected, compression)) => {
                 ready_v4_count += 1;
@@ -311,10 +318,7 @@ pub(crate) fn select_dsh_session_dirs(
                     artifact_path: selected.path,
                 }
             }
-            Err(blocked) => {
-                blocked_count += 1;
-                DshDiscoveredSessionStatus::Blocked { blocked }
-            }
+            Err(blocked) => DshDiscoveredSessionStatus::Blocked { blocked },
         };
         entries.push(DshDiscoveredSessionEntry {
             dir_name,
@@ -323,12 +327,12 @@ pub(crate) fn select_dsh_session_dirs(
         });
     }
 
-    check_budget(preflight)?;
+    mode.check_budget()?;
     Ok(DshRootDiscoveryReport {
         sessions_root: sessions_root.to_path_buf(),
+        blocked_count: entries.len() - ready_v4_count,
         entries,
         ready_v4_count,
-        blocked_count,
     })
 }
 

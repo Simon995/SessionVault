@@ -37,7 +37,7 @@ pub use source::{
     DshDiscoveredSessionEntry, DshDiscoveredSessionStatus, DshRootDiscoveryReport, DshSavedState,
     HoldReason, RebuildReason, SelectedGeneration, SnapshotRelation, SourceConfig, SourceSnapshot,
 };
-pub(crate) use source::{list_dsh_session_dirs, select_dsh_session_dirs};
+pub(crate) use source::{list_dsh_session_dirs, select_dsh_session_dirs, DiscoveryMode};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 struct Limits {

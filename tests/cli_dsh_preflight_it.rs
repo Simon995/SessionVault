@@ -210,8 +210,16 @@ fn only_registered_project_roots_are_enumerated_and_old_leaf_identity_is_stable(
     let ready = &projects[1]["entries"][3];
     assert_eq!(ready["session_dir"], b_leaf.to_str().unwrap());
     assert_eq!(ready["outcome"]["compression"], "zstd");
-    assert!(two.to_string().contains("physical_generation"));
-    assert!(two.to_string().contains("encoding_conflict"));
+    for (index, name, reason) in [
+        (1, "future", "physical_generation"),
+        (2, "mixed", "encoding_conflict"),
+    ] {
+        let entry = &projects[1]["entries"][index];
+        assert_eq!(entry["dir_name"], name);
+        assert_eq!(entry["outcome"]["status"], "blocked");
+        assert_eq!(entry["outcome"]["blocked"]["kind"], "unsupported");
+        assert_eq!(entry["outcome"]["blocked"]["reason"], reason);
+    }
     assert!(!fx.root.join("svault").exists());
 
     // 合法换编码不改变同一叶的来源路径。

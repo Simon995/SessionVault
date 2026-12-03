@@ -338,7 +338,7 @@ Windows 与 WSL Linux 实跑 [verify-dsh-rust-normalize-store.mjs](../scripts/ve
 
 库回归覆盖关闭 turn 后条数不变、绑定加入与移除、绑定变化与原生追加同轮发生时的公共全读指纹、凭据缺失、读取领先入库、历史目标重访、过期 Reparse、同头追加漂移及墓碑过滤；正式 CLI 矩阵另覆盖共用游标被旧写者抹掉凭据、A→B→A、未压缩与 zstd 双向切换，以及先流式读取再写入追加 / 改写内容。
 
-### 显式多项目预检（源码候选，未发布）
+### 显式多项目预检
 
 `dsh_provider::preflight_project_roots` 和 `svault dsh-preflight` 只接收同一 owner/host 下由宿主核验的显式项目会话父目录，不从环境变量、默认 DSH 目录或通用发现补根。项目、DSH 实例与 owner/host 的对应由宿主确认；这个入口不授予访问权限。
 
@@ -352,9 +352,27 @@ Windows 使用普通绝对盘符路径；不接 UNC、WSL 或设备命名空间�
 
 `cargo test --features store --test cli_dsh_preflight_it` 运行合成回归，平台用例默认显示 `ignored`。具备条件时加 `-- --include-ignored --test-threads=1` 运行：Windows 用 NTFS 验证大小写敏感目录和 verbatim 创建的歧义叶名；Linux 用 `unshare` 进入私有用户与挂载命名空间，用 `findmnt` 在挂载前确认目标的传播属性为 `private`，并核对 bind mount 实际成功且未传播回父进程。祖先冲突回归还需要 `strace` 和可用的 `ptrace`，用同一叶路径的正常选代校准目录枚举观测，再断言冲突批次只列根、不枚举会话叶。挂载守卫回归用校验完整参数的替身验证 `private` 和 `shared` 两条路径，不执行真实挂载。两组夹具都不碰总库。
 
-CLI 成功时输出一条 `kind=dsh_preflight` 的 NDJSON 记录，每个项目包含 `entries`、`ready_v4_count` 和 `blocked_count`；CLI 退出 `1` 表示预检未完成，参数错误退出 `2`。`ready_v4` 仅表示元数据选代成功，即使文件内容无效也不等于可捕获。叶的选代失败留在 `blocked`，不能理解成该来源已删除。预检仅列目录和观察工件元数据，不读会话正文，不启动原生运行时，不读绑定、游标或总库，也不写任何这些状态。
+CLI 成功时输出一条 `kind=dsh_preflight` 的 NDJSON 记录，每个项目包含 `entries`、`ready_v4_count` 和 `blocked_count`。根校验失败（含相对路径）或范围冲突时退出 `1`，不输出部分结果；缺少 `--project-root` 或其值不符合 `PROJECT=PATH` 等参数形状错误由 CLI 解析器拦截，退出 `2`。Rust 入口接受显式 `Deadline`，CLI 目前不设预检截止时间。`ready_v4` 仅表示元数据选代成功，即使文件内容无效也不等于可捕获。叶的选代失败留在 `blocked`，不能理解成该来源已删除。预检仅列目录和观察工件元数据，不读会话正文，不启动原生运行时，不读绑定、游标或总库，也不写任何这些状态。
 
 该入口不是对并发路径替换的句柄级隔离。正式捕获仍需宿主提供正文读取前的精确授权、捕获时的原生会话头核验及提交前的授权复核；当前预检不接这些流程。既有 `discover`、`scan-all`、单根环境变量和排除通用 JSONL 的规则均不变。
+
+#### 2026-12-03 交付与试运行证据
+
+| 环节 | 已核结果 | 不证明 |
+| --- | --- | --- |
+| 主线源码 `00f66dc7815a` | Windows 预检 CLI 6 项、库 528 项；WSL 预检 CLI 7 项（含私有挂载与目录枚举对照）、DSH 库专项 27 项；均无跳过。Windows 默认 / `store` bins 及双端严格 Clippy 通过。来源：本仓 `target/dsh-preflight-merge-{win,wsl}.log`。 | 不等于 Rust 消费方已升级或宿主已接真实来源。 |
+| TumeChat 合成双项目复验 | Windows 隔离构件 `svault dev (00f66dc7815a)`，SHA-256 `238b984859919aff2e5e0c94ddec26d38edf2f2483035bee1126dece6b1ee361`。普通 / zstd 均保留逻辑叶路径；未登记、另一 owner 和深层叶未进入报告；冲突及参数拒绝没有部分输出。合成树元数据、绑定、游标与库哨兵未变。来源：消费方留存报告，已回读并核对构件摘要。 | 不等于消费方生产装机；未读取正文、未启动真实 Host，也不是对下述优化发布构件的联验。 |
+| 双平台发布试运行 | `scripts/release.py v2026.12.03.1`（无 `--publish`）；双端版本 `svault 2026.12.03.1 (00f66dc7815a)`，`--help` 含 `--project-root`；构件各扫描四种本机路径写法均未检出。`SHA256SUMS` 三项通过，构建锁逐字匹配。来源：本仓 `target/dsh-release-dryrun-v2026.12.03.1.log` 与候选资产。 | 未打 tag、未发 Release、未装机；不是 rc.2 的 Linux 完整来源矩阵，也不是对试运行提交范围内每项功能的消费者验收。 |
+
+该次试运行 `SHA256SUMS`：
+
+```text
+3c28abbd5e04354be293db6d37561b844031ecf3734e3defea4dc1accab5d3f7  svault-v2026.12.03.1-x86_64-windows.exe
+0316912a580c40c7a3e5d0eeb673e7ca50abca3f3256a5ad43f80da55082cfc0  svault-v2026.12.03.1-x86_64-linux
+131e20139de984f24012c15176d82a84fdea98c218fb1459e9a8130f8899ffb9  svault-v2026.12.03.1-Cargo.lock
+```
+
+**四类消费影响**：CLI 只新增 `dsh-preflight`；Rust 新增 `dsh_provider` 预检入口与配套类型，不改既有构造字段或枚举值域；既有逐字段读取不变，新报告不能当捕获许可；`discover` 描述符和 `SourceMode` 不变。当前任务与发布状态见 [待做清单](backlog.md#当前状态)。
 
 ## 15. H.7 兼容验收与升级边界
 
@@ -372,7 +390,7 @@ CLI 成功时输出一条 `kind=dsh_preflight` 的 NDJSON 记录，每个项目�
 
 **升级顺序**：新证据进入共享总库前，先升级所有可能反序列化后重写事件的写者。已实跑的损失路径是旧 CLI `reattribute --apply`。另据消费方 2026-11-10 源码核对，QuotaBar 归档投影前自动调用 `recompute_attribution(..., false)`，其旧依赖经旧 `RawEvent` 与 `write_rewritten` 整代回写；这是已核源码风险，未实跑证明丢失，也未核真库是否含新证据。不能只提醒手动命令。消费方自行升级依赖、Cursor 存储与字段投影，本仓不替其 bump 指针。
 
-**后续状态（2026-11-11）**：上表与下方编译失败记录描述的是 11-10 的兼容样本，不代表当前消费方源码状态。后续源码已补齐解析状态持久化、完整目标接线及两类证据的投影保真；当前复审、合并和运行写者升级状态统一见 [待做清单](backlog.md#当前状态与执行顺序)。源码适配不改变旧版重写器的实测损失，也不等于运行写者已换；正式启用仍遵守上述升级顺序。
+**后续状态（2026-11-11）**：上表与下方编译失败记录描述的是 11-10 的兼容样本，不代表当前消费方源码状态。后续源码已补齐解析状态持久化、完整目标接线及两类证据的投影保真；当前复审、合并和运行写者升级状态统一见 [待做清单](backlog.md#当前状态)。源码适配不改变旧版重写器的实测损失，也不等于运行写者已换；正式启用仍遵守上述升级顺序。
 
 本轮验证记录（2026-11-10）：
 
