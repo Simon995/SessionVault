@@ -462,7 +462,8 @@ pub fn read_dir_entries(
 
 /// 受限发现用：将链接和 Windows 重解析点视为逐条目探测失败，不跟随它们。
 pub(crate) fn read_plain_dir_entries(path: &Path) -> Probed<Vec<Result<EntryFacts, ProbeError>>> {
-    if let Err(error) = check_plain_directory(path) {
+    if let Err(error) = walk_plain_directory(path, |part| plain_directory_metadata(part).map(drop))
+    {
         return Probed::Unknown(ProbeError::new(path, error));
     }
     read_dir_entries_impl(path, Some(path), true)
@@ -481,8 +482,8 @@ fn read_dir_entries_impl(
                     file_name: entry.file_name(),
                     path: entry.path(),
                     kind: match if plain {
-                        // DirEntry::metadata 不跟随符号链接；在 Windows 上检查原始属性，
-                        // 不把所有重解析点都当成 Rust 已识别的 symlink 类型。
+                        // 不跟随符号链接。Windows 的 DirEntry::metadata 使用枚举带回的
+                        // 原始属性，不按 entry.path() 再查，也不漏掉非 symlink 重解析点。
                         entry.metadata().and_then(|meta| plain_file_type(&meta))
                     } else {
                         entry.file_type()
@@ -674,30 +675,157 @@ fn plain_file_type(meta: &std::fs::Metadata) -> std::io::Result<std::fs::FileTyp
     Ok(ty)
 }
 
-/// 核对已存在目录的每一段，不先解析链接再反推目录合法。返回解析路径只供身份对照，
-/// 不替换调用方的来源路径拼写。仅适用于预检，不提供对并发路径替换的句柄级隔离。
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn resolve_plain_directory(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    check_plain_directory(path)?;
-    std::fs::canonicalize(path)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectoryIdentity {
+    volume: u64,
+    file: u128,
 }
 
+pub(crate) struct ObservedDirectory {
+    pub identity: DirectoryIdentity,
+    pub ancestors: Vec<DirectoryIdentity>,
+    /// 只用于检查登记拼写，不作为物理身份，也不替换来源路径。
+    pub resolved: std::path::PathBuf,
+}
+
+/// 从上到下核对每一段，先排除链接再收集目录身份与解析路径。仅用于预检，
+/// 不提供对并发路径替换的句柄级隔离。
 #[allow(clippy::disallowed_methods)]
-fn check_plain_directory(path: &Path) -> std::io::Result<()> {
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("not an absolute directory"));
+pub(crate) fn observe_plain_directory(path: &Path) -> std::io::Result<ObservedDirectory> {
+    let mut lineage = Vec::new();
+    let checked = walk_plain_directory(path, |part| {
+        lineage.push(plain_directory_identity(part)?);
+        Ok(())
+    })?;
+    let identity = lineage
+        .pop()
+        .expect("an absolute directory has at least one component");
+    Ok(ObservedDirectory {
+        identity,
+        ancestors: lineage,
+        resolved: std::fs::canonicalize(checked)?,
+    })
+}
+
+fn walk_plain_directory(
+    path: &Path,
+    mut visit: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::path::Component;
+
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::other(
+            "not an unambiguous absolute directory",
+        ));
     }
-    let parts: Vec<_> = path
+    // 关键：POSIX 上 lstat("link/") 会跟随最后一段链接。逐段观察前先去掉尾分隔符，
+    // 不用 canonicalize 清洗，因为它本身会跟链接。调用方持有的原拼写仍不改。
+    let checked: std::path::PathBuf = path.components().collect();
+    let parts: Vec<_> = checked
         .ancestors()
         .take_while(|part| part.is_absolute())
         .collect();
     for part in parts.into_iter().rev() {
-        let meta = std::fs::symlink_metadata(part)?;
-        if !plain_file_type(&meta)?.is_dir() {
-            return Err(std::io::Error::other("not a directory"));
-        }
+        visit(part)?;
+    }
+    Ok(checked)
+}
+
+fn require_plain_directory(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if !plain_file_type(meta)?.is_dir() {
+        return Err(std::io::Error::other("not a directory"));
     }
     Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn plain_directory_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)?;
+    require_plain_directory(&meta)?;
+    Ok(meta)
+}
+
+/// Windows 普通盘符路径里能原样打开的分量。设备名即使带扩展名也不是普通路径。
+#[cfg(windows)]
+pub(crate) fn plain_windows_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c <= '\u{1f}' || r#"<>:"/\|?*"#.contains(c))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(number.as_bytes(), [b'1'..=b'9']) || matches!(number, "¹" | "²" | "³")
+        })
+}
+
+/// 获取已校验路径的目录身份，不跟随末段链接。调用方须另核祖先与路径拼写。
+#[cfg(unix)]
+pub(crate) fn plain_directory_identity(path: &Path) -> std::io::Result<DirectoryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = plain_directory_metadata(path)?;
+    // bind mount 可能换路径但不会换目录的设备号与 inode。
+    Ok(DirectoryIdentity {
+        volume: meta.dev(),
+        file: u128::from(meta.ino()),
+    })
+}
+
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn plain_directory_identity(path: &Path) -> std::io::Result<DirectoryIdentity> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    };
+
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    require_plain_directory(&directory.metadata()?)?;
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: File 持有有效句柄直到调用返回；FileIdInfo 对应可写的 FILE_ID_INFO 缓冲区，
+    // 传入精确大小，失败时不采用缓冲区内容。
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(DirectoryIdentity {
+        volume: info.VolumeSerialNumber,
+        file: u128::from_le_bytes(info.FileId.Identifier),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn plain_directory_identity(_path: &Path) -> std::io::Result<DirectoryIdentity> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "physical directory identity is unavailable on this platform",
+    ))
 }
 
 /// 只读持有普通文件，阻止其他 Windows 句柄写入、删除或替换它。

@@ -222,29 +222,24 @@ pub fn discover_dsh_sessions_in_root(
     sessions_root: &Path,
     expected_compression: Option<Compression>,
 ) -> Result<DshRootDiscoveryReport, Blocked> {
-    discover_dsh_sessions(sessions_root, expected_compression, None)
+    let subdirs = list_dsh_session_dirs(sessions_root, None)?;
+    select_dsh_session_dirs(sessions_root, subdirs, expected_compression, None)
 }
 
-pub(crate) fn discover_dsh_sessions_for_preflight(
-    sessions_root: &Path,
-    deadline: Deadline,
-) -> Result<DshRootDiscoveryReport, Blocked> {
-    discover_dsh_sessions(sessions_root, None, Some(deadline))
+fn check_budget(preflight: Option<Deadline>) -> Result<(), Blocked> {
+    if preflight.as_ref().is_some_and(Deadline::expired) {
+        Err(Blocked::Unavailable("preflight_deadline_exhausted"))
+    } else {
+        Ok(())
+    }
 }
 
-fn discover_dsh_sessions(
+/// 只列直接会话叶，不打开叶目录或检查其中的工件。预检另做整批身份核对。
+pub(crate) fn list_dsh_session_dirs(
     sessions_root: &Path,
-    expected_compression: Option<Compression>,
     preflight: Option<Deadline>,
-) -> Result<DshRootDiscoveryReport, Blocked> {
-    let check_budget = || {
-        if preflight.as_ref().is_some_and(Deadline::expired) {
-            Err(Blocked::Unavailable("preflight_deadline_exhausted"))
-        } else {
-            Ok(())
-        }
-    };
-    check_budget()?;
+) -> Result<Vec<(String, PathBuf)>, Blocked> {
+    check_budget(preflight)?;
     if !sessions_root.is_absolute() {
         return Err(Blocked::Unavailable("sessions_root_not_absolute"));
     }
@@ -264,7 +259,7 @@ fn discover_dsh_sessions(
 
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     for item in raw_entries {
-        check_budget()?;
+        check_budget(preflight)?;
         let entry = item.map_err(|_| Blocked::Unavailable("sessions_root_entry_unverified"))?;
         let Some(name) = entry.file_name.to_str() else {
             if preflight.is_some() {
@@ -274,6 +269,11 @@ fn discover_dsh_sessions(
         };
         match entry.kind {
             Probed::Found(FileKind::Dir) => {
+                // 此时只有枚举返回的原始条目属性，还没用叶路径打开目录或选代。
+                #[cfg(windows)]
+                if preflight.is_some() && !probe::plain_windows_component(name) {
+                    return Err(Blocked::Unavailable("session_name_has_path_alias"));
+                }
                 subdirs.push((name.to_string(), entry.path));
             }
             Probed::Found(FileKind::File | FileKind::Other) => continue,
@@ -284,13 +284,21 @@ fn discover_dsh_sessions(
         }
     }
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(subdirs)
+}
 
+pub(crate) fn select_dsh_session_dirs(
+    sessions_root: &Path,
+    subdirs: Vec<(String, PathBuf)>,
+    expected_compression: Option<Compression>,
+    preflight: Option<Deadline>,
+) -> Result<DshRootDiscoveryReport, Blocked> {
     let mut entries = Vec::with_capacity(subdirs.len());
     let mut ready_v4_count = 0usize;
     let mut blocked_count = 0usize;
 
     for (dir_name, session_dir) in subdirs {
-        check_budget()?;
+        check_budget(preflight)?;
         let selected =
             select_generation_with_entries(&session_dir, expected_compression, preflight.is_some());
         let outcome = match selected {
@@ -315,7 +323,7 @@ fn discover_dsh_sessions(
         });
     }
 
-    check_budget()?;
+    check_budget(preflight)?;
     Ok(DshRootDiscoveryReport {
         sessions_root: sessions_root.to_path_buf(),
         entries,

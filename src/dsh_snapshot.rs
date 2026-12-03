@@ -30,7 +30,6 @@ pub use normalize::{
     DshSubagentCatalogEntry, DshSubagentDescriptor, DshSurfaceReplacement, DshUsageEntry,
     DshUsageStatus, NativeEventOwnership, NormalizedDshSnapshot, NormalizedEventSpan,
 };
-pub(crate) use source::discover_dsh_sessions_for_preflight;
 pub use source::{
     capture_source, discover_dsh_sessions_in_root, dsh_sessions_root_from_env,
     evaluate_commit_gate, evaluate_saved_commit_gate, parse_canonical_log_filename,
@@ -38,6 +37,7 @@ pub use source::{
     DshDiscoveredSessionEntry, DshDiscoveredSessionStatus, DshRootDiscoveryReport, DshSavedState,
     HoldReason, RebuildReason, SelectedGeneration, SnapshotRelation, SourceConfig, SourceSnapshot,
 };
+pub(crate) use source::{list_dsh_session_dirs, select_dsh_session_dirs};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 struct Limits {

@@ -346,7 +346,11 @@ Windows 与 WSL Linux 实跑 [verify-dsh-rust-normalize-store.mjs](../scripts/ve
 svault dsh-preflight --project-root "project-a=/abs/sessions/project-a" --project-root "project-b=/abs/sessions/project-b"
 ```
 
-Windows 使用普通绝对盘符路径；不接 UNC、WSL 或设备命名空间。根和祖先必须是非链接目录，Windows 同样拒绝重解析点。同一项目、同一拼写的登记可去重；冲突别名、父子重叠或无法完整枚举的根让整批失败，不输出部分清单。目录解析结果只用于比较，`session_dir` 保留原逻辑叶路径；既有来源不应换路径拼写或据目录名重新绑定，移动目录也不自动迁移身份。
+Windows 使用普通绝对盘符路径；不接 UNC、WSL 或设备命名空间。预检逐段检查根及祖先，去掉尾分隔符再探测，拒绝符号链接和 Windows 重解析点。根判重、祖先重叠与叶判重按物理目录身份判断：Unix 用设备号与 inode，Windows 用卷号与完整文件 ID，不因大小写折叠误合并不同目录。相同项目、相同拼写的根登记才可去重。
+
+先核完所有根，再浅枚举直接叶。Windows 若发现尾点、尾空格或设备名等歧义叶名，在用叶路径做身份查询或选代前拒绝。整批叶的物理身份必须互异，也不能与任何登记根或已观测到的根祖先相同。根或叶无法核实、冲突或可观察祖先重叠时整批失败，不输出部分清单；选代只在前述校验都通过后开始。不重建跨挂载点隐藏的物理祖先关系。`session_dir` 保留原逻辑叶路径；既有来源不应换路径拼写或据目录名重新绑定，移动目录也不自动迁移身份。
+
+`cargo test --features store --test cli_dsh_preflight_it` 运行合成回归，平台用例默认显示 `ignored`。具备条件时加 `-- --include-ignored --test-threads=1` 运行：Windows 用 NTFS 验证大小写敏感目录和 verbatim 创建的歧义叶名；Linux 用 `unshare` 进入私有用户与挂载命名空间，用 `findmnt` 在挂载前确认目标的传播属性为 `private`，并核对 bind mount 实际成功且未传播回父进程。祖先冲突回归还需要 `strace` 和可用的 `ptrace`，用同一叶路径的正常选代校准目录枚举观测，再断言冲突批次只列根、不枚举会话叶。挂载守卫回归用校验完整参数的替身验证 `private` 和 `shared` 两条路径，不执行真实挂载。两组夹具都不碰总库。
 
 CLI 成功时输出一条 `kind=dsh_preflight` 的 NDJSON 记录，每个项目包含 `entries`、`ready_v4_count` 和 `blocked_count`；CLI 退出 `1` 表示预检未完成，参数错误退出 `2`。`ready_v4` 仅表示元数据选代成功，即使文件内容无效也不等于可捕获。叶的选代失败留在 `blocked`，不能理解成该来源已删除。预检仅列目录和观察工件元数据，不读会话正文，不启动原生运行时，不读绑定、游标或总库，也不写任何这些状态。
 

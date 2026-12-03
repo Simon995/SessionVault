@@ -89,4 +89,8 @@ keyring = { version = "2.3", optional = true }
 zeroize = { version = "1.8", optional = true }
 ruzstd = "0.8"
 
+[target.'cfg(windows)'.dependencies]
+# DSH 预检比较目录的卷号和完整文件 ID，不从路径大小写猜物理身份。
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
