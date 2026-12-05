@@ -320,6 +320,10 @@ def run(args):
                 "SYNTHETIC_ROUND round=2",
             ],
         ),
+        "SSH_ENDPOINT": (
+            "ssh_endpoint_archive_guard",
+            ["SSH_ENDPOINT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1"],
+        ),
     }
     if args.host_exit_log is not None:
         evidence = host_discovery_evidence(args.host_exit_log)
