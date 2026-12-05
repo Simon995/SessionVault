@@ -213,7 +213,49 @@ def host_discovery_evidence(path):
     return reports[0].encode()
 
 
+def ssh_transport_evidence(path):
+    path = path.resolve(strict=True)
+    assert path.is_relative_to(WORK.parent)
+    check_ordinary(path, False)
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    expected = [
+        ("online", "a", 0, "present"),
+        ("online", "b", 0, "present"),
+        ("stopped", "a", 0, "present"),
+        ("stopped", "b", 255, "unreachable"),
+        ("restarted", "b", 0, "present"),
+        ("absent", "b", 3, "confirmed_absent"),
+        ("restored", "b", 0, "present"),
+    ]
+    fields = ("phase", "endpoint", "rc", "verdict")
+    assert [tuple(row[key] for key in fields) for row in rows] == expected
+    for row in rows:
+        hashes = {
+            "present": {"sha256", "sentinel", "git_config"},
+            "confirmed_absent": {"sentinel", "git_config"},
+            "unreachable": set(),
+        }[row["verdict"]]
+        assert set(row) == set(fields) | hashes
+        assert all(re.fullmatch(r"[0-9a-f]{64}", row[name]) for name in hashes)
+        baseline = rows[0 if row["endpoint"] == "a" else 1]
+        assert all(row[name] == baseline[name] for name in hashes)
+    assert rows[0]["sha256"] != rows[1]["sha256"]
+    assert rows[0]["sentinel"] != rows[1]["sentinel"]
+    states = {"unreachable": "unknown", "confirmed_absent": "confirmed_absent"}
+    return json.dumps(
+        {
+            "unavailable": {"state": states[rows[3]["verdict"]]},
+            "absent": {"state": states[rows[5]["verdict"]]},
+        }
+    ).encode()
+
+
 def run(args):
+    transport = (
+        ssh_transport_evidence(args.ssh_transport_log)
+        if args.ssh_transport_log
+        else None
+    )
     consumer = args.consumer.resolve(strict=True)
     assert (
         git(consumer, "rev-parse", f"{CANDIDATE}:third_party/SessionVault")
@@ -325,6 +367,12 @@ def run(args):
             ["SSH_ENDPOINT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1"],
         ),
     }
+    if transport is not None:
+        write_owned(source / "src-tauri/ssh-transport-receipts.json", transport)
+        expected["SSH_TRANSPORT"] = (
+            "ssh_transport_archive_guard",
+            ["SSH_TRANSPORT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1"],
+        )
     if args.host_exit_log is not None:
         evidence = host_discovery_evidence(args.host_exit_log)
         write_owned(source / "src-tauri/host-exit-discovery.json", evidence)
@@ -374,6 +422,11 @@ def main():
         "--host-exit-log",
         type=Path,
         help="also feed the captured WSL/UNC unreachable verdicts to the archive guard test",
+    )
+    parser.add_argument(
+        "--ssh-transport-log",
+        type=Path,
+        help="also replay validated loopback SSH verdicts from a JSONL capture under target",
     )
     return run(parser.parse_args())
 

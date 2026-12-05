@@ -590,8 +590,31 @@ fn full_rounds() {
     assert_eq!(traces[0], traces[1]);
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointReceipts {
+    unavailable: Receipt,
+    absent: Receipt,
+}
+
 #[test]
 fn ssh_endpoint_archive_guard() {
+    endpoint_archive_guard(EndpointReceipts {
+        unavailable: Receipt::Unknown,
+        absent: Receipt::ConfirmedAbsent,
+    });
+    println!("SSH_ENDPOINT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1");
+}
+
+#[test]
+fn ssh_transport_archive_guard() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ssh-transport-receipts.json");
+    let (bytes, _) = checked_slot(&path);
+    endpoint_archive_guard(serde_json::from_slice(&bytes).unwrap());
+    println!("SSH_TRANSPORT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1");
+}
+
+fn endpoint_archive_guard(receipts: EndpointReceipts) {
     const SECOND_ENDPOINT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let fixture = Fixture::new();
     let (db, store) = fixture.databases();
@@ -681,8 +704,8 @@ fn ssh_endpoint_archive_guard() {
         |manifest| {
             configure(manifest);
             let second = &mut manifest.pairs[ARCHIVE];
-            second.plain = Receipt::Unknown;
-            second.packed = Receipt::Unknown;
+            second.plain = receipts.unavailable.clone();
+            second.packed = receipts.unavailable;
         },
     );
     let (result, _) = fixture.round(&db, &store, &dir, &unavailable);
@@ -702,8 +725,16 @@ fn ssh_endpoint_archive_guard() {
     assert_eq!(result.scanned_files, 4);
     snapshot(&fixture).unchanged_from(&baseline);
 
-    let (dir, absent) =
-        fixture.configured_manifest("endpoint-confirmed-absent", None, misses, clock, configure);
+    let (dir, absent) = fixture.configured_manifest(
+        "endpoint-confirmed-absent",
+        None,
+        misses,
+        clock,
+        |manifest| {
+            configure(manifest);
+            manifest.pairs[ARCHIVE].plain = receipts.absent;
+        },
+    );
     let (result, _) = fixture.round(&db, &store, &dir, &absent);
     assert_eq!(result.scanned_files, 3);
     assert_eq!(result.archived_files, 1);
@@ -724,7 +755,6 @@ fn ssh_endpoint_archive_guard() {
     assert_eq!(after.rows["source_sync_state"].len(), 3);
     assert_eq!(after.rows["usage_facts"], baseline.rows["usage_facts"]);
     verify_attribution();
-    println!("SSH_ENDPOINT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1");
 }
 
 #[derive(Deserialize)]
