@@ -144,6 +144,36 @@ cargo test --lib --features store discover::host_exit_test::real_wsl_unc_and_ide
 - 每个实例提供相同的绝对 `cwd`（如 `/home/dev/work`）、小型 Git 仓（`.git/config` 只写 `example.invalid` 远端）、测试专用配置根内 `projects/<project>/active.jsonl`、独立的可读哨兵及预期文件摘要。实际宿主若用其他布局，记录它的有效路径。离线回放的本机接收侧夹具则采用 `.claude/projects/ssh-<uuid>/active.jsonl`，同 `cwd` 的本机转录走普通项目目录。只有远端实测接入层确实生成且使用该布局时，才能把这条路径算作真实发现证据。
 - 主失败对照先读成功，再由统筹停止 B 的隔离实例，使用新连接确认失败，同时正向核 A 仍可读。再恢复原 B 实例及原夹具，确认摘要相同。固定回环地址使 DNS 与此对照无关；认证拒绝可独立测，归为未知。确认缺席时保持 B 在线，把目标合成文件移到发现范围外，核哨兵和目录仍可读，并记录对原路径的明确缺席回执。若测试接入层支持 `.zst` 备选，还要核该形态明确缺席。保留每轮退出状态、连接或文件判决及对应刷新结果，不能以空 stdout 断定缺席。
 
+## 2026-12-05 SSH 回环传输实测
+
+以 `e9f97d1` 为基线，用 WSL 内的 OpenSSH 8.9p1 客户端连接同侧回环上的两个隔离 `sshd` 端点。每条回执使用新连接，核固定主机公钥，只用测试私钥认证。服务端执行固定只读命令，进入预期的 `cwd` 和转录目录，读取哨兵与 Git 配置的摘要并枚举已登记的转录文件。在线时客户端对实际收到的转录字节计算 SHA-256，与夹具清单逐条相符。两端转录与哨兵有不同摘要。Git 配置只在夹具中读取。
+
+| 阶段 | 端点 | `ssh` 退出码 | 判决 |
+| --- | --- | ---: | --- |
+| 两端在线 | A | `0` | `present`，转录摘要以 `c77c00ecea29` 开头 |
+| 两端在线 | B | `0` | `present`，转录摘要以 `19397f82298e` 开头 |
+| 停 B | A | `0` | `present`，三个摘要与 A 的基线相同 |
+| 停 B | B | `255` | `unreachable`，新连接被拒绝，没有返回认证命令的回执 |
+| 重启同一 B 实例 | B | `0` | `present`，三个摘要与 B 的基线相同 |
+| B 保持在线，目标移出发现目录 | B | `3` | `confirmed_absent`。认证命令核完哨兵与 Git 摘要并成功枚举目录，明确没有目标文件，随后返回专用状态 `3` |
+| 在同一 B 实例把目标放回原位 | B | `0` | `present`，三个摘要与 B 的基线相同 |
+
+容器由统筹停启，文件由统筹在夹具文件系统内移出再放回。原始回执 SHA-256 为 `779f414e648400442bce41c99bc0603809131496b53578c29399b2c310296b6a`，日志与实机参数留在本机。认证失败、超时、探测命令失败或摘要不符均无法生成确认缺席回执。真实连接只覆盖 WSL 回环与预置夹具，Desktop／VS Code 的实际转录生成和交付路径仍未核。
+
+复跑时，从 WSL 原生侧在仓库根运行以下探针。每个阶段按上表调用，按顺序保存七条 JSON 到本仓 `target`。在 Windows 的 Git Bash 通过 `wsl.exe` 调用时设置 `MSYS2_ARG_CONV_EXCL='*'`，保留 WSL 绝对路径。`lab.json` 由隔离容器所有者生成，含专用密钥和 `known_hosts` 的本机路径及每个端点的端口、夹具摘要。
+
+```bash
+uv run --offline --no-project python -I scripts/synthetic-ssh-replay/probe_loopback.py --lab '<lab.json>' --endpoint a --phase online
+```
+
+随后在 Windows 运行固定候选回放。驱动要求阶段、端点、状态、摘要齐全且顺序一致，拒绝缺少回执与恢复摘要不符的对照。回放把 B 的真实断连和确认缺席回执分别映射为 `Unknown` 和 `ConfirmedAbsent`，喂入固定候选的普通刷新。归属和正文仍用前一阶段的冻结夹具，验证双库处置。它保留真实传输回执与消费测试之间的边界，没有给 SessionVault 增加 SSH 连接入口。
+
+```bash
+uv run --offline --no-project python -I scripts/synthetic-ssh-replay/verify.py --consumer '<consumer-repo>' --ssh-transport-log target/ssh-loopback-evidence.jsonl
+```
+
+固定候选四组测试的 Cargo 原生退出码为 `0 / 0 / 0 / 0`（六项隔离出口、合成双库两轮、离线端点用例、实际传输回执用例）。真实断连回执和恢复轮都保持受检双库状态不变。在线确认缺席只归档 B 对应来源一次，原用量与会话保留，其余活动账本双确认。两项坏清单对照在构建前各以退出码 `1` 拒绝。
+
 ## 交付前复审（2026-11-26）
 
 1. **身份扫描。** 同一进程的两个扫描轮次都把显式登记的 SSH 根计为 `skipped_remote`，探测判决保持 `not_probed`。本机给 `.git/config` 写入无效 UTF-8，首轮报 `unresolved`，恢复配置后次轮写入 git 身份。修复前两个根都计为 `unresolved`。
