@@ -66,16 +66,15 @@ enum Command {
         /// 无状态：忽略且不写状态文件，每次从头全量扫（调试/一次性用）。
         #[arg(long)]
         stateless: bool,
-        /// **只扫这几类来源**（可重复）。不给 = 扫全部适用于本次模式的来源。
-        ///
-        /// 🔴 **它存在是因为「靠环境变量做隔离」不成立。** `CLAUDE_CONFIG_DIR` /
-        /// `CODEX_HOME` 只覆盖宿主本机的根，而 **WSL 发现是第三条路**，不受它们管。
-        /// 实测（2026-08-24）：一次本该只扫一个 JSONL 根的扫描，把宿主真实的 WSL
-        /// 会话（上千条事件）读进了目标库 —— 而调用方以为自己已经隔离好了。
-        ///
-        /// **一个只挡住两条路、而实际有三条的护栏，与没有护栏长得一模一样。**
+        /// 按类型筛选发现结果（可重复）。常规发现仍会枚举宿主及 WSL。
+        /// 单独选择 antigravity-cli 时仅访问其配置根。--root 仅支持 jsonl。
         #[arg(long, value_enum)]
         only: Vec<SourceTypeArg>,
+        /// 仅扫描指定本机绝对目录下的普通 JSONL。要求 --store，并隐含 --stateless。
+        /// 跳过宿主来源发现和 WSL 挂载探测。
+        #[cfg(feature = "store")]
+        #[arg(long, value_name = "DIR", requires = "store", conflicts_with = "state")]
+        root: Option<PathBuf>,
         /// 把扫到的事件**写进总库** —— Class-A 的写入口（TumeFlow task #44）。
         ///
         /// 🔴 **没有这个口的时候，写总库只能经 `TotalStore` 这个 Rust 库 API，
@@ -1141,9 +1140,10 @@ fn main() {
             state,
             stateless,
             only,
+            root,
             write_store,
             store,
-        } => run_scan_all(profile, state, stateless, only, write_store, store),
+        } => run_scan_all(profile, state, stateless, only, write_store, store, root),
         #[cfg(not(feature = "store"))]
         Command::ScanAll {
             profile,
@@ -1602,8 +1602,15 @@ fn scan_one(
     roots: std::sync::Arc<session_vault::attribution::RootRegistry>,
     prefetch: &Prefetched,
     bindings: &session_vault::SessionBindingRegistry,
+    #[cfg(feature = "store")] explicit_root: bool,
     #[cfg(feature = "store")] dsh_context: Option<DshScanContext>,
 ) -> (Scanned, session_vault::report::SourceReport) {
+    #[cfg(feature = "store")]
+    if explicit_root {
+        let (observation, report) =
+            session_vault::scan::scan_explicit_jsonl(s, profile, roots, bindings);
+        return (Scanned::Observed(observation), report);
+    }
     #[cfg(feature = "store")]
     if session_vault::dsh_provider::is_source(s) {
         let context = dsh_context.unwrap_or(DshScanContext {
@@ -1862,8 +1869,14 @@ fn run_scan_all(
     only: Vec<SourceTypeArg>,
     write_store: bool,
     store_arg: Option<PathBuf>,
+    #[cfg(feature = "store")] root: Option<PathBuf>,
 ) -> i32 {
     let spawns_before = session_vault::wsl::spawn_count();
+    #[cfg(feature = "store")]
+    if root.is_some() && only.iter().any(|kind| *kind != SourceTypeArg::Jsonl) {
+        log::error!(target: tag::CLI, "--root only supports --only jsonl");
+        return 1;
+    }
     if write_store && only.contains(&SourceTypeArg::AntigravityCli) {
         log::error!(target: tag::CLI, "antigravity-cli is a read-only source; omit --write-store");
         return 1;
@@ -1876,15 +1889,31 @@ fn run_scan_all(
         }
     };
 
+    #[cfg(feature = "store")]
+    let explicit_sources = if let Some(root) = &root {
+        match session_vault::discover::discover_local_jsonl_root(root) {
+            Ok(sources) => Some(sources),
+            Err(error) => {
+                log::error!(target: tag::CLI, "cannot scan explicit root {}: {error}", root.display());
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "store"))]
+    let explicit_sources = None;
+    let explicit_root = explicit_sources.is_some();
     let selects_antigravity = only.contains(&SourceTypeArg::AntigravityCli);
     let antigravity_only = selects_antigravity
         && only
             .iter()
             .all(|source_type| *source_type == SourceTypeArg::AntigravityCli);
-    let discover_antigravity = !write_store && (only.is_empty() || selects_antigravity);
+    let discover_antigravity =
+        !explicit_root && !write_store && (only.is_empty() || selects_antigravity);
 
     // 在打开写库、读游标或发事件前拒绝与源数据树相交的状态输出。
-    let state_path = if stateless {
+    let state_path = if stateless || explicit_root {
         None
     } else {
         resolve_state_path(state_arg)
@@ -1900,8 +1929,7 @@ fn run_scan_all(
         }
     }
 
-    // 🔴 **先开库，再扫。** 反过来的话，一轮几分钟的全量扫描跑完才发现库打不开 ——
-    // 那一轮的读全白做，而且游标没推进，下一轮还得重来。
+    // 先核验显式根，再开写库。两种模式都在读取转录正文之前开库，避免读完整轮才发现库打不开。
     #[cfg(feature = "store")]
     let writer = if write_store {
         match open_scan_writer(store_arg.clone()) {
@@ -1913,7 +1941,12 @@ fn run_scan_all(
     };
 
     let deadline = session_vault::deadline::Deadline::unbounded();
-    let discovered = if antigravity_only {
+    let discovered = if let Some(sources) = explicit_sources {
+        Ok(session_vault::discover::DiscoveryOutcome {
+            sources,
+            ..Default::default()
+        })
+    } else if antigravity_only {
         session_vault::discover::discover_antigravity_cli_reported(deadline)
     } else if discover_antigravity {
         session_vault::discover::discover_all_reported(deadline)
@@ -1955,7 +1988,11 @@ fn run_scan_all(
         roots,
         roots_error,
         antigravity_bindings,
-    } = scan_read_settings(store_arg, include_antigravity, antigravity_only);
+    } = scan_read_settings(
+        store_arg,
+        include_antigravity,
+        !antigravity_only && !explicit_root,
+    );
     let antigravity_bindings = (include_antigravity && roots_error.is_none()).then(|| {
         antigravity_bindings
             .as_ref()
@@ -2139,6 +2176,8 @@ fn run_scan_all(
             } else {
                 &session_bindings
             },
+            #[cfg(feature = "store")]
+            explicit_root,
             #[cfg(feature = "store")]
             Some(DshScanContext {
                 reasons,
@@ -3148,7 +3187,7 @@ struct ScanReadSettings {
 fn scan_read_settings(
     store_arg: Option<PathBuf>,
     include_antigravity: bool,
-    antigravity_only: bool,
+    probe_wsl_mounts: bool,
 ) -> ScanReadSettings {
     let open = || -> Result<Option<session_vault::TotalStore>, String> {
         let path = resolve_store_path(store_arg).ok_or("no data_local_dir; pass --store")?;
@@ -3161,11 +3200,10 @@ fn scan_read_settings(
     };
     match open() {
         Ok(Some(store)) => {
-            // 定向 Antigravity 扫描只用已有根的路径信息，不为归属启动发行版探挂载。
-            let mounts = if antigravity_only {
-                Vec::new()
-            } else {
+            let mounts = if probe_wsl_mounts {
                 session_vault::host_drive_mounts()
+            } else {
+                Vec::new()
             };
             let (roots, status) = store.project_root_registry_reported(&mounts);
             ScanReadSettings {
@@ -3188,7 +3226,7 @@ fn scan_read_settings(
 fn scan_read_settings(
     _store_arg: Option<PathBuf>,
     _include_antigravity: bool,
-    _antigravity_only: bool,
+    _probe_wsl_mounts: bool,
 ) -> ScanReadSettings {
     ScanReadSettings::default()
 }
@@ -4205,6 +4243,7 @@ mod tests {
             roots(),
             &Default::default(),
             &Default::default(),
+            false,
             None,
         );
         assert!(
@@ -4231,6 +4270,7 @@ mod tests {
             roots(),
             &Default::default(),
             &Default::default(),
+            false,
             None,
         );
         assert!(matches!(scanned, Scanned::Projected { .. }));

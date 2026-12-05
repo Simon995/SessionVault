@@ -213,6 +213,136 @@ impl Fixture {
     }
 }
 
+#[test]
+fn scan_explicit_root_only_reads_its_jsonl_and_never_attempts_wsl() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.source, messages(&["ambient JSONL"])).unwrap();
+    let isolated = fixture.root.join("selected input");
+    let nested = isolated.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("selected.jsonl"), messages(&["selected JSONL"])).unwrap();
+    std::fs::write(isolated.join("ignored.txt"), messages(&["wrong extension"])).unwrap();
+
+    let root = isolated.to_str().unwrap();
+    let selected = [
+        "scan-all",
+        "--root",
+        root,
+        "--only",
+        "jsonl",
+        "--profile",
+        "full",
+    ];
+    let check_scan = |args: &[&str], wrote_store| {
+        let mut command = fixture.command();
+        // 同一输入若被常规正文调度重新按环境判型，会被误认成 DSH 逻辑目录。
+        command.env("SVAULT_DSH_SESSIONS_DIR", &nested);
+        let output = fixture.output_with(command, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("wsl.exe spawn attempts during scan-all: 0 (1 sources)"),
+            "{stderr}"
+        );
+        let rows = successful_rows(args, output);
+        let summary = only_row(&rows, "summary");
+        assert_eq!(summary["sources"], 1);
+        assert_eq!(summary["wrote_store"], wrote_store);
+        assert!(summary["state_saved"].is_null());
+        assert!(summary["discovery_unreachable"].is_null());
+        rows
+    };
+
+    let written = check_scan(&[selected.as_slice(), &["--write-store"]].concat(), true);
+    assert_eq!(only_row(&written, "summary")["written_events"], 1);
+    assert_eq!(fixture.contents("current"), ["selected JSONL"]);
+    let read = check_scan(&selected, false);
+    assert_eq!(event_contents(&read), ["selected JSONL"]);
+    let event = &only_row(&read, "event")["event"];
+    assert_eq!(event["source_type"], "jsonl");
+    assert_eq!(event["source_location"], json!({"kind": "local"}));
+
+    let ordinary = fixture.run(&[
+        "scan-all",
+        "--only",
+        "jsonl",
+        "--profile",
+        "full",
+        "--stateless",
+    ]);
+    assert_eq!(event_contents(&ordinary), ["ambient JSONL"]);
+    #[cfg(windows)]
+    assert_eq!(
+        only_row(&ordinary, "summary")["discovery_unreachable"],
+        json!(["wsl:*"])
+    );
+}
+
+#[test]
+fn scan_explicit_root_rejects_invalid_scope_before_creating_a_store() {
+    let fixture = Fixture::new();
+    let missing = fixture.root.join("missing");
+    let existing = fixture.source.parent().unwrap().to_str().unwrap();
+    let state = fixture.state.to_str().unwrap();
+    for (args, failure) in [
+        (
+            vec!["--root", missing.to_str().unwrap()],
+            "cannot scan explicit root",
+        ),
+        (
+            vec!["--root", "relative"],
+            "expected an absolute local directory",
+        ),
+        (
+            vec!["--root", existing, "--only", "codex"],
+            "--root only supports --only jsonl",
+        ),
+        (
+            vec!["--root", existing, "--state", state],
+            "cannot be used with",
+        ),
+    ] {
+        let args = [vec!["scan-all", "--write-store"], args].concat();
+        let output = fixture.output(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains(failure), "{args:?}: {stderr}");
+    }
+    let without_store = fixture
+        .command()
+        .args(["scan-all", "--root", existing, "--write-store"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&without_store.stderr);
+    assert_eq!(without_store.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--store"), "{stderr}");
+    assert!(!fixture.store.exists());
+    assert!(!fixture.root.join("fixture.key").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_explicit_root_rejects_links_before_writing_any_source() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.source, messages(&["outside the explicit root"])).unwrap();
+    let explicit = fixture.root.join("selected");
+    std::fs::create_dir(&explicit).unwrap();
+    std::fs::write(explicit.join("ordinary.jsonl"), messages(&["inside"])).unwrap();
+    std::os::unix::fs::symlink(&fixture.source, explicit.join("linked.jsonl")).unwrap();
+    let result = fixture.output(&[
+        "scan-all",
+        "--root",
+        explicit.to_str().unwrap(),
+        "--write-store",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("could not completely enumerate"));
+    assert!(!fixture.store.exists());
+}
+
 fn messages(texts: &[&str]) -> String {
     texts
         .iter()
@@ -1851,7 +1981,6 @@ fn only_row<'a>(rows: &'a [Value], kind: &str) -> &'a Value {
     selected[0]
 }
 
-#[cfg(windows)]
 fn event_contents(rows: &[Value]) -> Vec<&str> {
     rows_by_kind(rows, "event")
         .into_iter()
