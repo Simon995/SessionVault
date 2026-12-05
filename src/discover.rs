@@ -835,6 +835,57 @@ fn artifact_suffix(glob: &str) -> Option<&str> {
     }
 }
 
+/// Recursively discover ordinary JSONL transcripts in one explicit local directory.
+/// Incomplete enumeration fails the request. Provider configuration and WSL discovery are bypassed.
+#[cfg(feature = "store")]
+#[doc(hidden)] // Used by the CLI in this package.
+pub fn discover_local_jsonl_root(root: &Path) -> std::io::Result<Vec<SourceRef>> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    if !root.is_absolute()
+        || !root
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected an absolute local directory",
+        ));
+    }
+    #[cfg(windows)]
+    if !matches!(root.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+        || root.components().any(|part| matches!(part, Component::Normal(name) if !name.to_str().is_some_and(crate::probe::plain_windows_component)))
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected an ordinary Windows drive path"));
+    }
+
+    let read_entries = |path: &Path| {
+        crate::probe::read_plain_dir_entries(path).map(|mut entries| {
+            entries.retain(|entry| !matches!(entry, Ok(facts) if matches!(facts.kind, Probed::Found(FileKind::Other))));
+            entries
+        })
+    };
+    let listing = collect_matching(root, "**/*.jsonl", true, false, &read_entries, None);
+    if listing.incomplete {
+        return Err(Error::other(
+            "could not completely enumerate the explicit JSONL root",
+        ));
+    }
+    Ok(listing
+        .files
+        .into_iter()
+        .map(|path| SourceRef {
+            source_type: SourceType::Jsonl,
+            source_location: SourceLocation::Local,
+            source_mode: SourceMode::AppendLog,
+            path,
+            project_root: None,
+            artifact_kind: None,
+        })
+        .collect())
+}
+
 pub fn collect_artifact_files(dir: &Path, glob: &str, recursive: bool) -> Vec<PathBuf> {
     collect_artifact_files_reported(dir, glob, recursive).0
 }

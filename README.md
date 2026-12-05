@@ -98,6 +98,20 @@ CLI：
   （没读成，**不是**删了）。**判「已删」要凭 `source_gone`，不能凭「不在列表里」** ——
   本仓从没采到的来源也不在列表里。
 
+### 定向扫描普通 JSONL（`store` 构建）
+
+```text
+svault scan-all --root <absolute-jsonl-directory> --store <isolated-db> --write-store
+```
+
+| 参数组合 | 会访问的来源与宿主出口 |
+| --- | --- |
+| 常规 `scan-all`，包括 `--only jsonl` | 从已启用的本机 provider 根、显式 DSH 根与 WSL 枚举。`--only` 按类型筛选发现结果。打开已有总库后还会查询 WSL 挂载，以便归属。 |
+| `--only antigravity-cli`（Windows，只读） | 仅枚举显式配置的 Antigravity CLI 根，使用已有库的项目根，跳过 WSL 枚举与挂载探测。 |
+| `--root DIR --store FILE` | 递归枚举显式目录下的普通 `*.jsonl`，来源类型为 `jsonl`。跳过 provider 发现、DSH、WSL 枚举与挂载探测。Windows 使用普通本机盘符绝对路径。链接、重解析点或枚举失败会使扫描在开写库前退出。 |
+
+`--root` 隐含 `--stateless`，不能与 `--state` 同用。可省略 `--only`，或指定 `--only jsonl`。`--store` 指定读取项目根的库，带 `--write-store` 时也是写入目标。独立验收应使用隔离的总库、`SVAULT_KEY_FILE` 和 `SVAULT_SESSION_BINDINGS`。钥匙和会话绑定沿用既有规则，扫描只写通过绑定检查的记录。源目录应由调用方独占，目录核验不防并发路径替换。详见[扫描与写库契约](docs/INGEST_KERNEL.md#1311-class-a-的写入口svault-scan-all---write-store)。
+
 ## DSH 来源配置（`store` 构建）
 
 使用带 `store` feature 的构建，并在运行进程中显式配置：

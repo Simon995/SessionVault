@@ -483,6 +483,30 @@ pub fn scan_append_log_with_bindings(
     }
 }
 
+/// Scan an explicitly listed ordinary JSONL file without provider routing or compressed fallback.
+#[cfg(feature = "store")]
+#[doc(hidden)] // Used by the CLI in this package.
+pub fn scan_explicit_jsonl(
+    source: &SourceRef,
+    profile: Profile,
+    roots: Arc<RootRegistry>,
+    bindings: &SessionBindingRegistry,
+) -> (AppendLogObservation, SourceReport) {
+    scan_append_log(
+        &LocalSource {
+            path: &source.path,
+            stored: Default::default(),
+            allow_compressed: false,
+        },
+        source,
+        None,
+        None,
+        profile,
+        roots,
+        bindings,
+    )
+}
+
 /// 其余形态骨架未实装：返回 NoCursor，事件空。
 ///
 /// ⚠️ **不塞进 `ParseQuality::Unavailable`**：那表示「读不成」，而这里是「这种来源
@@ -793,6 +817,7 @@ enum Stored {
 struct LocalSource<'a> {
     path: &'a std::path::Path,
     stored: std::cell::Cell<Stored>,
+    allow_compressed: bool,
 }
 
 impl<'a> LocalSource<'a> {
@@ -800,6 +825,7 @@ impl<'a> LocalSource<'a> {
         Self {
             path,
             stored: Default::default(),
+            allow_compressed: true,
         }
     }
 }
@@ -816,6 +842,9 @@ impl ByteSource for LocalSource<'_> {
             crate::probe::Probed::Found(f) => {
                 self.stored.set(Stored::Plain);
                 return Ok((f.len, f.modified_unix));
+            }
+            crate::probe::Probed::Absent if !self.allow_compressed => {
+                return Err(format!("{} not found", self.path.display()));
             }
             crate::probe::Probed::Absent => {}
             crate::probe::Probed::Unknown(e) => return Err(e.to_string()),
@@ -2570,6 +2599,31 @@ mod tests {
             assert!(obs.events.iter().any(|e| e.usage.is_some()), "读的是原文件");
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(&zst);
+        }
+
+        #[cfg(feature = "store")]
+        #[test]
+        fn explicit_jsonl_does_not_fall_back_to_a_compressed_sibling() {
+            let (path, mut source) = temp_source_codex(
+                "explicit-packed",
+                "{\"role\":\"user\",\"session_id\":\"fixture\",\"content\":\"packed\"}\n",
+            );
+            source.source_type = crate::SourceType::Jsonl;
+            let zst = compress_in_place(&path);
+            let (regular, _) = scan_obs(&source, None);
+            assert_eq!(regular.events.len(), 1);
+            let (explicit, _) = scan_explicit_jsonl(
+                &source,
+                Profile::Full,
+                no_roots(),
+                &SessionBindingRegistry::empty(),
+            );
+            assert!(matches!(
+                explicit.quality,
+                ParseQuality::Unavailable(ScanFailure::Stat(_))
+            ));
+            assert!(explicit.events.is_empty());
+            std::fs::remove_file(zst).unwrap();
         }
 
         /// 压缩件读不懂（坏了、不是 zstd）不能当成空文件或「没有新内容」：问不出大小就是 `Stat`
