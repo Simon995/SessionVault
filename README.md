@@ -175,14 +175,18 @@ project_root)` 随机生成的数据密钥。旧明文/`sv1` 库事务迁移并�
 
 ## 构建
 
-Windows 上用 **GNU 工具链**（`stable-x86_64-pc-windows-gnu`，**MSRV 1.87**——
-解压 Codex 压缩会话用的 `ruzstd` 0.8.3 要求它，见 `Cargo.toml`）。GNU target 编 `windows-sys` 需 `dlltool.exe`
-（WinLibs 提供）在 PATH 上。
-
 ```sh
-cargo build         # lib + svault
-cargo test          # 单测（WSL 实机 IT 需 SVAULT_WSL_IT=1，默认跳过）
+cargo build --locked                       # lib + svault
+cargo test --locked --features store       # 库、CLI、集成和 doctest
 ```
+
+本仓提交 `Cargo.lock`，CI 和 CLI 发布均用 `--locked`，复用同一依赖集合。
+作为 Rust 库被引用时，本仓的锁不替代消费方的 `Cargo.lock`。
+[GitHub Actions](.github/workflows/rust.yml) 在 Linux 原生与 Windows MSVC 上运行格式、严格 Clippy、完整 `store` 测试及默认 / `store` 二进制检查。
+CI 固定 Rust 工具链，不是 `Cargo.toml` 声明的 MSRV（1.87）验证。
+本地也可用 Windows GNU 工具链；编译 `windows-sys` 需在 PATH 提供 `dlltool.exe`（如 WinLibs）。
+
+需要 WSL、系统钥匙链或真实会话的测试默认显示 `ignored`，不会计为通过。满足对应夹具或宿主前提后，按测试全名逐项运行，例如 `cargo test --locked --features store --lib rekey_through_the_os_keychain_it -- --ignored --test-threads=1`。真实 WSL / UNC 合成夹具的复跑方式见 [Remote SSH 记录](docs/remote-ssh-attribution.md#2026-12-05-真实-wsl-与-unc-出口实测)。
 
 ## 主密钥从哪来
 

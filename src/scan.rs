@@ -3001,17 +3001,16 @@ mod tests {
         );
     }
 
-    /// 实机：QuotaBar 按规则 2 提的三条判据（2026-10-10）。需 Windows + WSL，且置 `SVAULT_WSL_IT=1`。
+    /// 实机：QuotaBar 按规则 2 提的三条判据（2026-10-10）。
     ///
     /// 夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读 —— 不往发行版里写，也不从这边删它的文件。
     /// 单独跑（`--test-threads=1`）：数的是全进程的 `wsl.exe` 启动次数。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn prefetch_meets_the_wsl_spawn_budget_it() {
         use crate::observation::{ParseQuality, ScanFailure, SourceChange};
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let line = |session: &str, text: &str| format!("{}\n", claude_line(session, text));
         let distro = crate::wsl::list_distros(unbounded())
@@ -3204,15 +3203,14 @@ mod tests {
 
     /// 实机：强制重读时整份读分批 —— 结果与逐个读逐字节一致，`wsl.exe` 次数 = 1 次 stat +
     /// 每批 1 次 + 每个超过单文件上限的文件 1 次（QuotaBar 按规则 2 提的判据，2026-10-12）；
-    /// 读之后被截断的文件退回逐个读、照旧报读失败。需 Windows + WSL，且置 `SVAULT_WSL_IT=1`，
-    /// 单独跑（`--test-threads=1`）。夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读。
+    /// 读之后被截断的文件退回逐个读、照旧报读失败。单独跑（`--test-threads=1`）。
+    /// 夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn whole_reads_are_batched_and_match_one_by_one_it() {
         use crate::observation::{ParseQuality, ScanFailure};
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let distro = crate::wsl::list_distros(unbounded())
             .unwrap()
@@ -3370,15 +3368,14 @@ mod tests {
 
     /// 实机：发行版里只剩压缩件时按逻辑路径读，结果与读原文件逐字节相同。每轮 `wsl.exe` 次数：
     /// 第一次见到它 3（批量 stat、批量问压缩件身份、一批整份读）；身份没变的稳态 2（不读）；
-    /// 被改写后 3（重读）；两种形态都不在 2（stat 失败，不去读）。需 Windows + WSL，且置
-    /// `SVAULT_WSL_IT=1`，单独跑（`--test-threads=1`）。夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读。
+    /// 被改写后 3（重读）；两种形态都不在 2（stat 失败，不去读）。单独跑（`--test-threads=1`）。
+    /// 夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn a_compressed_rollout_reads_the_same_over_wsl_it() {
         use crate::observation::{ParseQuality, ScanFailure};
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let distro = crate::wsl::list_distros(unbounded())
             .unwrap()
@@ -3592,13 +3589,12 @@ mod tests {
     }
 
     /// 实机：快照预读每个发行版一次 `wsl.exe`，结果与逐个读一致；超过单文件上限的照旧单独读。
-    /// 需 Windows + WSL，且置 `SVAULT_WSL_IT=1`，单独跑（`--test-threads=1`）。
+    /// 单独跑（`--test-threads=1`）。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn snapshot_prefetch_reads_a_distro_in_one_call_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let distro = crate::wsl::list_distros(unbounded())
             .unwrap()

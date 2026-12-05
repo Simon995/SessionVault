@@ -282,7 +282,9 @@ mod tests {
     /// 漏掉本机根时它们全是 `None`，而输出看起来只是「这些来源没有项目」。
     #[cfg(windows)]
     #[test]
+    #[ignore = "reads real Windows/WSL roots and requires an existing local snapshot"]
     fn local_snapshots_carry_a_project_root() {
+        let _live_wsl = crate::wsl::live_wsl_test();
         let found = super::enumerate(&crate::host_drive_mounts());
         assert!(
             found.sources.iter().any(|s| {

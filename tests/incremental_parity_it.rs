@@ -1,7 +1,7 @@
 //! 集成测试造 fixture 要直接碰盘 —— 边界管的是生产行为。
 #![allow(clippy::disallowed_methods)]
 
-//! 增量保真离线验证（env-gated 实机）。
+//! 增量保真离线验证（默认忽略的实机测试）。
 //!
 //! 证明 `parse_lines`「分块带状态续解」与「整文件一次解」**逐字段一致**——这正是 QuotaBar
 //! step 3（`svault_index` 写库路径）增量正确性的根据：QuotaBar 复用同一个 `parse_lines`，
@@ -11,9 +11,9 @@
 //! 与 `parity` 工具互补：`parity` 验「SessionVault 全量 scan facts == QuotaBar 原生 cache facts」；
 //! 本测验「SessionVault 分块解 == 整解」。两者合起来 ⇒ 分块（=step 3 增量）facts == 原生 facts。
 //!
-//! 默认跳过——需置 `SVAULT_PARITY_IT=1` 且本机有真实 Claude/Codex 本地会话才跑：
+//! 只在本机有真实 Claude/Codex 本地会话、且允许读取它们时执行：
 //! ```text
-//! SVAULT_PARITY_IT=1 cargo test --test incremental_parity_it -- --nocapture
+//! cargo test --locked --test incremental_parity_it -- --ignored --nocapture
 //! ```
 
 use session_vault::catalog::Profile;
@@ -54,12 +54,8 @@ fn assert_chunk_equals_whole(ctx: &ParseCtx, lines: &[&str], split: usize, whole
 }
 
 #[test]
+#[ignore = "reads real local Claude and Codex session files"]
 fn incremental_parse_equals_whole_on_real_local_data() {
-    if std::env::var("SVAULT_PARITY_IT").is_err() {
-        eprintln!("skip incremental_parity_it (set SVAULT_PARITY_IT=1 to run on real local data)");
-        return;
-    }
-
     let sources = discover().expect("discover sources");
     let mut files_checked = 0usize;
     let mut events_checked = 0usize;

@@ -84,8 +84,8 @@
 - ~~压缩长度 / 绑定守卫 / 整件读取量具；调用级身份与压缩缓存诊断；实验判据加固~~ ✅ `7c3506f` / `556d1f8` / `74e9ca6` / `71c58ff` 已推送。复跑入口、计时嵌套、二进制哈希绑定和失败边界统一见 [性能记录](refresh-performance.md) 与 [候选验证](dsh-rc2-source-qualification.md)；宿主是否启用须核实际 target 过滤与输出，不因源码交付划掉真实观测任务。
 - **[本仓，小，非交付前置]** 长空格字面量只逐条确认真正误折叠的日志 / SQL / 断言，不把正常缩进当缺陷。
 - **[本仓，按诊断需要]** 日志规范中的逐轮 `run_id` 和 CLI 日志参数仍是目标，现行能力见 [LOGGING.md](LOGGING.md)；不把文档目标当现有 API。
-- **[本仓，待补验证门]** 将原生 Linux 的 `cargo test --features store --test cli_scan_baseline_it` 纳入交付验证。现有推送钩子只检查公开仓安全与指令体量，库测试也不编译 CLI 集成测试，曾漏掉跨平台测试对 Windows 专属辅助函数的引用。完成判据是 Linux 集成测试实际运行并能确认 Unix 专属回归已执行。
-- 本仓无 CI，Linux 平台专属分支仍须 WSL 手动验证；真实刷新观测期间避免并行构建 / WSL 实验干扰负载。
+- **双平台交付门**：[Rust checks](../.github/workflows/rust.yml) 用同一依赖锁在原生 Linux 和 Windows 跑完整 `store` 测试，不再只跑库测试。交付以同一 PR 提交的两个作业均通过、Linux 日志实际执行 `scan_explicit_root_rejects_links_before_writing_any_source` 为判据；本地公开仓安全与指令体量预推送钩子保留。
+- CI 不替代实机验证；真实刷新观测期间避免并行构建 / WSL 实验干扰负载。
 
 ## G. 有效视图与跨工具续接
 

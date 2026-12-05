@@ -9,14 +9,14 @@ SessionVault 是多个编程 agent 会话的摄取内核与加密总库（Rust c
 ## 1. 命令与门
 
 - 克隆后先执行 `git config core.hooksPath .githooks`：pre-push 在推送时跑下面两道闸，不过就拒绝推送；没配的克隆不受保护。
-- 提交前：`cargo fmt --all`、`cargo test --lib --features store`（动到 `dsh_snapshot` 或其 `include_str!` 嵌入脚本时带 `--features store,dsh-experimental`）。feature 组合逐个编：`cargo check --bins`（默认）与 `--features store` 都要过。
-- clippy：`cargo clippy --all-targets --all-features -- -D warnings` 保持 0 条。
+- 提交前：`cargo fmt --all`、`cargo test --locked --features store`（动到 `dsh_snapshot` 或其 `include_str!` 嵌入脚本时带 `--features store,dsh-experimental`）。feature 组合逐个编：`cargo check --locked --bins`（默认）与 `--features store` 都要过。
+- clippy：`cargo clippy --locked --all-targets --all-features -- -D warnings` 保持 0 条。CI 在 Windows MSVC 与原生 Linux 上用同一份提交的依赖锁跑这些门；不验证 MSRV。
 - 公开仓闸：`uv run python scripts/check-public-safe.py`（扫整个工作区和 `origin/main..HEAD` 的 commit message，先自检再扫）。
 - 体量闸：`uv run python scripts/check-agents-budget.py`（本文件 ≤200 行、≤24 KB、单行 ≤320 字符；`CLAUDE.md` 只能是 `@AGENTS.md` 导入壳）。
 - 发布 svault：`uv run python scripts/release.py <tag>` 试运行，加 `--publish` 才打标签、发 GitHub Release、装到 `%LOCALAPPDATA%\svault\bin`；二进制里嵌着本机家目录就拒绝发布。
 - 变异验证用 `scripts/mutate.py`：变异要打在生产实际走的路径上，脚本自己备份、自己还原并核字节一致。工作区里有的文件是 CRLF（检出遗留，入库仍是 LF），按字节匹配目标时按文件实际的换行写。
-- 实机测试默认不跑，单独开、`--test-threads=1`：`SVAULT_WSL_IT=1`（真 WSL；旧测试在 Windows 临时目录建夹具并沿用 `/mnt/<盘>`，单桥整件读取测试在本仓 `target` 下建夹具、经实际 `wslpath` 转换后读）、`SVAULT_KEYCHAIN_IT=1`（真钥匙链，测试专用服务名，只删自己建的条目）。
-- 改了非 Windows 分支（`wsl.rs` 的桩、Unix 文件权限）要在 WSL 里用 Linux 工具链编、跑一次：本仓没有 CI，开发机编不到那一支。
+- 实机测试 `#[ignore]`。满足相应用例的前提后，按名字用 `-- --ignored --test-threads=1` 单独跑，不批跑忽略组。注意部分用例读真实来源；只用隔离夹具测总库，系统钥匙链测试只使用专用服务名。复跑入口见 README「构建」。
+- 改非 Windows 分支要看原生 Linux CI 的实际执行结果；CI 不替代 WSL/UNC、真实钥匙链及消费方行为验收。
 - 清理构建目录前先看 `git worktree list --porcelain`：`target` 下可能有仍需保留的工作树与验证证据，不能仅凭目录名判可删。
 - 「没问成」在 `src/` 里的规模现查，不写进文档：`grep -rc 没问成 src/ --include=*.rs | awk -F: '{s+=$2} END {print s}'`。
 

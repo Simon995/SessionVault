@@ -625,8 +625,10 @@ mod tests {
     ///
     /// 用不存在的发行版驱动真实路径（约 0.1s 失败），不伪造错误。
     #[test]
+    #[ignore = "requires real Windows UNC and WSL access to exercise a missing distro"]
     #[cfg(windows)]
     fn a_wsl_root_decodes_through_the_access_bridge() {
+        let _live_wsl = crate::wsl::live_wsl_test();
         let prefix = r"\\wsl.localhost\NoSuchDistro_quotabar_xyz";
         let backend = probe_backend_for(prefix);
         match backend.probe(

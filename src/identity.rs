@@ -1010,21 +1010,8 @@ mod tests {
     /// `Unknown` ⇒ `canonical_id` 恒为 `null` ⇒ 同一个仓的两份 checkout 永远
     /// 不同身份（记忆库里 37 条 + 24 条各持一半）。
     ///
-    /// ⚠️ 用**不存在的发行版**驱动（约 0.1s 失败，不必等超时），与
-    /// `unreachable_client()` 走死代理、`WSL_E_DISTRO_NOT_FOUND` 同一个手法：
-    /// 走真实路径，不伪造错误。
-    ///
-    /// 🔴 **判据必须能把两条路分开，而这一点我第一版写错了。** 第一版断言
-    /// `msg.contains("wsl")` —— 而**被探的路径本身就含 `wsl:`**，于是取消分派、
-    /// 全走本机 FS 的变异**照样全绿**。观测量选错，护栏就是装饰。
-    /// 现在断言桥自己的操作名前缀，那是本机那条路产不出来的。
-    ///
-    /// ⚠️ **2026-08-20 改过一次字面量，而那不是护栏失灵，恰恰是它在工作。**
-    /// `wsl_repo_id` 收口到 `git_config_path` 之后，入桥的第一站从
-    /// `read_file_at`（`wsl read …`）变成了 `stat_kind`（`wsl stat_kind …`）——
-    /// **判据没变（走没走桥），变的是从哪个门进去。** 所以两个前缀都认。
-    /// 🔴 仍然**不许**放宽成 `contains("wsl")`：被探的路径本身就含 `wsl:`，
-    /// 那样写的话「取消分派、全走本机 FS」的变异照样全绿（本测试第一版的原错）。
+    /// 走真实分派路径，单测在 WSL 进程边界返回启动失败，不访问宿主。
+    /// 精确断言进程边界的错误，而非检查含有 `wsl`：被探的路径本身就含 `wsl:`。
     #[test]
     #[cfg(windows)]
     fn a_canonical_wsl_root_goes_through_the_bridge_not_the_local_fs() {
@@ -1035,13 +1022,8 @@ mod tests {
             Deadline::after(std::time::Duration::from_secs(20)),
         )
         .expect_err("不存在的发行版必须报「没问成」，不能给出一个身份");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("wsl probe_git_roots")
-                || msg.contains("wsl stat_kind")
-                || msg.contains("wsl read"),
-            "错误应带访问桥自己的操作名；走本机 FS 时这里会是 InvalidFilename。实际：{msg}"
-        );
+        assert_eq!(err.message, crate::wsl::ISOLATED_SPAWN_FAILURE);
+        assert!(Path::new(&err.path).ends_with(".git"), "{err}");
     }
 
     /// 🔴 **WSL 侧的 linked worktree —— 层 2 的判据。**

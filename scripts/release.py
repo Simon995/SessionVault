@@ -126,7 +126,7 @@ def main() -> int:
     notes.write_text(
         f"svault，提交 `{head}`。\n\n"
         f"- 校验：`sha256sum -c SHA256SUMS`；`svault --version` 应输出 `svault {want}`。\n"
-        "- `-Cargo.lock` 是构建时用的依赖锁（本仓不入库），用于复现。\n"
+        "- `-Cargo.lock` 是该提交的构建依赖锁，用于复现。\n"
         "- 无桌面 Linux 需设 `SVAULT_KEY_FILE`，见 README「主密钥从哪来」。\n",
         encoding="utf-8", newline="\n",
     )
