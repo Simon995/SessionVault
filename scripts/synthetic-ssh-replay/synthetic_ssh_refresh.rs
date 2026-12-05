@@ -81,6 +81,7 @@ struct Manifest {
     misses: BTreeMap<String, (String, i64)>,
     root_answers: BTreeMap<String, RootAnswer>,
     identity_roots: Vec<String>,
+    unreachable_from_host: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -275,7 +276,7 @@ pub(super) fn discover() -> (Vec<SourceRef>, Vec<String>) {
     with(|state| {
         outlet(state, Outlet::Discovery);
         let mut present = Vec::new();
-        let mut unreachable = Vec::new();
+        let mut unreachable = state.manifest.unreachable_from_host.clone();
         for pair in &state.manifest.pairs {
             match (&pair.plain, &pair.packed, pair.chosen()) {
                 (_, _, Some(_)) => present.push(pair.source.clone()),

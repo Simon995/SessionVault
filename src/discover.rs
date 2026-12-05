@@ -420,54 +420,7 @@ fn discover_by_mode(
             }
             continue;
         }
-        for art in &desc.artifacts {
-            if matches!(art.status, Status::Planned) {
-                continue;
-            }
-            if art.source_mode != wanted {
-                continue;
-            }
-            let dir = root.join(&art.subdir);
-            // 🔴 `is_dir()` 把**所有**错误折叠成 false（评审 [P2]）—— 权限拒绝、
-            // 元数据读失败，全都长得像「这个目录不存在」。而下面那个错误感知的遍历
-            // 压根走不到，于是 `local` 不会进 `unreachable`，prune 照样删存量。
-            // 判据必须显式区分 `NotFound`（事实）与其余（没问成）。
-            match crate::probe::LocalBackend::rooted_at(root)
-                .probe(&dir, crate::deadline::Deadline::unbounded())
-            {
-                crate::probe::Probed::Found(crate::probe::FileKind::Dir) => {}
-                crate::probe::Probed::Found(_) => continue, // 存在但不是目录 —— 那是事实，不是故障
-                crate::probe::Probed::Absent => continue,
-                crate::probe::Probed::Unknown(e) => {
-                    log::warn!(target: tag::DISCOVER, "stat failed: {e}");
-                    if !unreachable.contains(&LOCAL_LOCATION.to_string()) {
-                        unreachable.push(LOCAL_LOCATION.to_string());
-                    }
-                    continue;
-                }
-            }
-            let (files, walk_failed) = collect_artifact_sources(&dir, art);
-            if walk_failed && !unreachable.contains(&LOCAL_LOCATION.to_string()) {
-                unreachable.push(LOCAL_LOCATION.to_string());
-            }
-            log::debug!(
-                target: tag::DISCOVER,
-                "scanned subdir: provider={} subdir={} files={}",
-                desc.name,
-                art.subdir,
-                files.len()
-            );
-            for path in files {
-                out.push(SourceRef {
-                    source_type: desc.source_type,
-                    source_location: SourceLocation::Local,
-                    source_mode: art.source_mode,
-                    path,
-                    project_root: None,
-                    artifact_kind: artifact_kind(art),
-                });
-            }
-        }
+        discover_local_config(&mut out, &mut unreachable, wanted, &desc, root);
     }
     if wanted == SourceMode::AppendLog {
         if let Some(root) = crate::dsh_snapshot::dsh_sessions_root_from_env() {
@@ -489,6 +442,54 @@ fn discover_by_mode(
         sources: out,
         unreachable,
     })
+}
+
+fn discover_local_config(
+    out: &mut Vec<SourceRef>,
+    unreachable: &mut Vec<String>,
+    wanted: SourceMode,
+    desc: &catalog::ProviderDescriptor,
+    root: &Path,
+) {
+    use crate::probe::{FileKind, LocalBackend, Probed};
+    let backend = LocalBackend::rooted_at(root);
+    for art in &desc.artifacts {
+        if matches!(art.status, Status::Planned) || art.source_mode != wanted {
+            continue;
+        }
+        let dir = root.join(&art.subdir);
+        // `is_dir()` 把权限拒绝、元数据读失败都折成了「目录不在」，会误触发 prune。
+        match backend.probe(&dir, crate::deadline::Deadline::unbounded()) {
+            Probed::Found(FileKind::Dir) => {}
+            Probed::Found(_) | Probed::Absent => continue,
+            Probed::Unknown(e) => {
+                log::warn!(target: tag::DISCOVER, "stat failed: {e}");
+                if !unreachable.iter().any(|key| key == LOCAL_LOCATION) {
+                    unreachable.push(LOCAL_LOCATION.to_owned());
+                }
+                continue;
+            }
+        }
+        let (files, walk_failed) = collect_artifact_sources(&dir, art);
+        if walk_failed && !unreachable.iter().any(|key| key == LOCAL_LOCATION) {
+            unreachable.push(LOCAL_LOCATION.to_owned());
+        }
+        log::debug!(
+            target: tag::DISCOVER,
+            "scanned subdir: provider={} subdir={} files={}",
+            desc.name,
+            art.subdir,
+            files.len()
+        );
+        out.extend(files.into_iter().map(|path| SourceRef {
+            source_type: desc.source_type,
+            source_location: SourceLocation::Local,
+            source_mode: art.source_mode,
+            path,
+            project_root: None,
+            artifact_kind: artifact_kind(art),
+        }));
+    }
 }
 
 fn discover_dsh(
@@ -547,6 +548,22 @@ fn discover_wsl(
             return;
         }
     };
+    discover_wsl_locations(out, unreachable, wanted, &distros, |distro, queries| {
+        crate::wsl::list_files_many(distro, queries, deadline)
+    });
+}
+
+#[cfg(windows)]
+fn discover_wsl_locations(
+    out: &mut Vec<SourceRef>,
+    unreachable: &mut Vec<String>,
+    wanted: SourceMode,
+    distros: &[String],
+    mut list: impl FnMut(
+        &str,
+        &[(String, String)],
+    ) -> std::result::Result<Vec<crate::wsl::ListAnswer>, String>,
+) {
     let descriptors = catalog::builtin_descriptors();
     for distro in distros.iter().filter(|d| crate::wsl::is_user_distro(d)) {
         // 先按原来的顺序列出这个发行版要问的各族，再一次问完、按同一顺序处理 ——
@@ -597,7 +614,7 @@ fn discover_wsl(
         let key = format!("wsl:{distro}");
         // 🔴 整批没问成 ⇒ 这个发行版**每一族**都没问成：位置记进 `unreachable`，一个来源也不报。
         // 逐族问时其余族还能各自报出来；但位置已标没问成，调用方本就不会据本轮结果删存量。
-        let answers = match crate::wsl::list_files_many(distro, &queries, deadline) {
+        let answers = match list(distro, &queries) {
             Ok(a) => a,
             Err(e) => {
                 log::warn!(target: tag::DISCOVER, "wsl find failed: distro={distro} err={e}");
@@ -865,6 +882,9 @@ fn collect_files_into(
         }
     }
 }
+
+#[cfg(all(test, windows, feature = "store"))]
+mod host_exit_test;
 
 #[cfg(test)]
 // 测试要造 fixture（建目录、写文件、再核一遍），允许直接碰盘 —— 文件系统边界

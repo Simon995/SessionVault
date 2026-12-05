@@ -151,6 +151,17 @@ impl Fixture {
         misses: HashMap<String, (String, i64)>,
         decision_secs: i64,
     ) -> (PathBuf, Manifest) {
+        self.configured_manifest(name, archive_present, misses, decision_secs, |_| ())
+    }
+
+    fn configured_manifest(
+        &self,
+        name: &str,
+        archive_present: bool,
+        misses: HashMap<String, (String, i64)>,
+        decision_secs: i64,
+        configure: impl FnOnce(&mut Manifest),
+    ) -> (PathBuf, Manifest) {
         let dir = self.base.join(name);
         fs::create_dir(&dir).unwrap();
         let pairs = specs()
@@ -189,14 +200,16 @@ impl Fixture {
                 }
             })
             .collect();
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             pairs,
             mounts: vec![("/mnt/q".into(), "Q:".into())],
             decision_secs,
             misses: misses.into_iter().collect(),
             root_answers: BTreeMap::from([(LOOSE.into(), RootAnswer::NoRoot)]),
             identity_roots: vec![LOCAL_ROOT.into(), WSL_ROOT.into()],
+            unreachable_from_host: Vec::new(),
         };
+        configure(&mut manifest);
         save(
             &dir.join("manifest.json"),
             &serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -573,4 +586,73 @@ fn full_rounds() {
         traces.push(trace);
     }
     assert_eq!(traces[0], traces[1]);
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostDiscovery {
+    wsl_unreachable: Vec<String>,
+    unc_unreachable: Vec<String>,
+}
+
+#[test]
+fn host_exit_archive_guard() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("host-exit-discovery.json");
+    let (bytes, _) = checked_slot(&path);
+    let report: HostDiscovery = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report.unc_unreachable, ["local"]);
+    assert_eq!(report.wsl_unreachable.len(), 1);
+    let distro = report.wsl_unreachable[0].strip_prefix("wsl:").unwrap();
+    assert!(distro.starts_with("SvaultFixtureUnregistered-"));
+    for (label, location, keys) in [
+        (
+            "wsl",
+            SourceLocation::Wsl(distro.to_owned()),
+            report.wsl_unreachable.clone(),
+        ),
+        ("unc", SourceLocation::Local, report.unc_unreachable),
+    ] {
+        let fixture = Fixture::new();
+        let (db, store) = fixture.databases();
+        store.register_project_root(LOCAL_ROOT, RootSource::Scan);
+        store.register_project_root(WSL_ROOT, RootSource::Scan);
+        let clock = super::super::now_unix_secs() as i64;
+        let configure = |manifest: &mut Manifest| {
+            manifest.pairs[ARCHIVE].source.source_location = location.clone();
+        };
+        let (dir, manifest) =
+            fixture.configured_manifest("active", true, HashMap::new(), clock, configure);
+        let (result, _) = fixture.round(&db, &store, &dir, &manifest);
+        assert_eq!(result.scanned_files, 4);
+        let (dir, manifest) =
+            fixture.configured_manifest("settled", true, HashMap::new(), clock, configure);
+        fixture.round(&db, &store, &dir, &manifest);
+        let misses = store.probe_misses();
+        assert_eq!(misses[LOOSE].0, "none");
+        let baseline = snapshot(&fixture);
+        assert_eq!(baseline.rows["agent_session_files"].len(), 4);
+        assert_eq!(baseline.rows["usage_facts"].len(), 4);
+        assert_eq!(baseline.rows["source_sync_state"].len(), 4);
+        assert!(baseline.rows["archived_sources"].is_empty());
+
+        let (dir, manifest) =
+            fixture.configured_manifest("unreachable", false, misses.clone(), clock, |m| {
+                configure(m);
+                m.unreachable_from_host = keys;
+            });
+        let (result, _) = fixture.round(&db, &store, &dir, &manifest);
+        assert_eq!(result.archived_files, 0, "ARCHIVED_UNREACHABLE {label}");
+        assert_eq!(result.pruned_files, 0);
+        snapshot(&fixture).unchanged_from(&baseline);
+
+        let (dir, manifest) =
+            fixture.configured_manifest("confirmed-absent", false, misses, clock, configure);
+        let (result, _) = fixture.round(&db, &store, &dir, &manifest);
+        assert_eq!(result.archived_files, 1);
+        let after = snapshot(&fixture);
+        assert_eq!(after.rows["archived_sources"].len(), 1);
+        assert_eq!(after.rows["source_sync_state"].len(), 3);
+        assert_eq!(after.rows["usage_facts"], baseline.rows["usage_facts"]);
+        println!("HOST_EXIT_ARCHIVE_PASS {label} unreachable=0 confirmed_absent=1");
+    }
 }

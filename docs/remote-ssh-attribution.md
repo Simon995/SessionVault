@@ -89,6 +89,28 @@ Windows 本地样本取自当天用 `lstat`、命名空间复查、真实 `.zst`
 
 2026-12-05 用全新源码归档复跑：六项出口对照和一项完整刷新用例通过，两个 Cargo 原生退出码和外层驱动均为 `0`。两轮受检状态与检查点的 SHA-256 均为 `5149a2d7e7a1738b87efa20ff1a66c3c1ad96a4fabb30be387b98f13a3a40567`；实际初始有效根与挂载摘要前缀均为 `4c7a429d7012`，采用判决为零。状态摘要含实际写入时间，只要求同一次实验内一致，不要求跨次复跑的哈希相同。原始日志只留本机。
 
+## 2026-12-05 真实 WSL 与 UNC 出口实测
+
+以 `dc342e5` 为基线构建测试目标。不调用全宿主发现：WSL 只问指定的发行版和夹具家目录，使用实际批量列表脚本、解析器和描述符；Windows 本地与 UNC 用同一配置根发现逻辑，只传显式夹具根。生产入口仍枚举原有位置，测试的 `$HOME` 替换不编入正常构建。没有访问真实 `~/.claude`、`~/.codex` 或已有项目，也没有打开真实库。
+
+| 路径 | 实际判据 |
+| --- | --- |
+| Windows 本地、WSL 桥、`\\wsl.localhost` | 各发现两条合成来源。Codex 只存 `.zst`，发现仍报逻辑 `.jsonl`；真实 `wsl.exe` 文件状态和 UNC 元数据都确认压缩件存在、普通件缺席。UNC 对目录、文件和 Git config 的成功访问未启动 WSL 桥进程。 |
+| 根与身份 | WSL 规范形、UNC 传给根分派的结果都是同一 WSL Git 根；后者的根分派按契约走桥。独立用 UNC backend 直接找到 Git 根、读本地 Git config。合成内存总库对 Windows、WSL 的两个 checkout 写入相同 Git 身份，未访问配置里的远端。 |
+| 实际失败与空结果 | 确认不存在的发行版使 `wsl.exe` stat 报错、根为 `Failed`、对应 UNC 为 `Unknown`。批量 WSL 发现报 `wsl:<distro>` 不可达，UNC 配置根发现报 `local` 不可达。可达命名空间中的空来源路径则不报不可达；不能把单纯缺件或删目录当作发行版/共享故障。 |
+
+复跑：分别在 WSL 原生侧和 Windows 原生侧执行 `uv run --offline --no-project python -I scripts/prepare-host-exit-fixture.py`。前者在 `/tmp` 建新目录（需 Git、`libzstd.so.1`），后者在本仓 `target` 建新目录（需 Git、Python 3.14）。在 Windows 设置 `SVAULT_WSL_IT=1`、`SVAULT_HOST_EXIT_DISTRO=<distro>`、`SVAULT_HOST_EXIT_WSL=<linux-fixture>`、`SVAULT_HOST_EXIT_WINDOWS=<windows-fixture>`，运行：
+
+```bash
+cargo test --lib --features store discover::host_exit_test::real_wsl_unc_and_identity_exits -- --ignored --exact --nocapture --test-threads=1 > target/host-exit-native.log 2>&1
+```
+
+在 Git Bash 须设置 `MSYS2_ENV_CONV_EXCL=SVAULT_HOST_EXIT_WSL`，否则 POSIX 环境变量值会被换成 Windows 路径，夹具前置断言拒绝执行。Windows 实机用例原生退出码为 `0`（1 项通过）。
+
+另从固定 QuotaBar `75005f6` 和它钉住的 `934c40a` 新建隔离测试构件：运行 `uv run --offline --no-project python -I scripts/synthetic-ssh-replay/verify.py --consumer "<consumer-repo>" --host-exit-log target/host-exit-native.log`。驱动读入实机发现回执，不手填不可达位置。针对 WSL 和 UNC 分别先写入活动来源，再在没有发现目标的轮次回放对应不可达键：两例都不归档、不清理，受检文件、会话、用量、账本和总库快照不变。各自的确认缺席对照使用同一逻辑来源和同样的空负载，只移除不可达判决，两例各归档一次，保留用量并关闭活动账本。这一步验证消费方处置，不声称在同一物理故障位置实测了断开和恢复。
+
+候选三组 Cargo 原生退出码为 `0 / 0 / 0`（六项隔离负对照、一项双库回放、一项覆盖两类位置的归档回归）。日志和夹具均留本机。此轮不触发生产宿主刷新，不做真实 SSH 访问，也不验证主机性能或历史生产输入。
+
 ## 交付前复审（2026-11-26）
 
 1. **身份扫描。** 同一进程的两个扫描轮次都把显式登记的 SSH 根计为 `skipped_remote`，探测判决保持 `not_probed`。本机给 `.git/config` 写入无效 UTF-8，首轮报 `unresolved`，恢复配置后次轮写入 git 身份。修复前两个根都计为 `unresolved`。

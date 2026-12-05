@@ -308,10 +308,24 @@ pub fn list_files_many(
     queries: &[(String, String)],
     deadline: crate::deadline::Deadline,
 ) -> Result<Vec<ListAnswer>, String> {
+    list_files_many_with(distro, queries, "", deadline)
+}
+
+#[cfg(windows)]
+fn list_files_many_with(
+    distro: &str,
+    queries: &[(String, String)],
+    setup: &str,
+    deadline: crate::deadline::Deadline,
+) -> Result<Vec<ListAnswer>, String> {
     if queries.is_empty() {
         return Ok(Vec::new());
     }
-    let out = run_bash_stdin(distro, &list_many_script(queries), deadline)?;
+    let mut script = list_many_script(queries);
+    if !setup.is_empty() {
+        script.insert_str(0, setup);
+    }
+    let out = run_bash_stdin(distro, &script, deadline)?;
     if !out.status.success() {
         return Err(format!(
             "wsl list_files_many {distro} exited {:?}: {}",
@@ -324,6 +338,30 @@ pub fn list_files_many(
         queries,
         String::from_utf8_lossy(&out.stderr).trim(),
     ))
+}
+
+#[cfg(all(windows, test, feature = "store"))]
+pub(crate) fn list_fixture_files_many(
+    distro: &str,
+    home: &str,
+    queries: &[(String, String)],
+    deadline: crate::deadline::Deadline,
+) -> Result<Vec<ListAnswer>, String> {
+    let suffix = home
+        .strip_prefix("/tmp/svault-host-exit-")
+        .expect("isolated WSL path");
+    assert!(
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    );
+    // Test-only HOME substitution. The production listing script and parser are unchanged.
+    let setup = format!(
+        "HOME=\"{home}\"\n[[ ! -L \"$HOME\" && ! -L \"$HOME/.claude\" && ! -L \"$HOME/.codex\" ]] || exit 8\n\
+         read -r marker < \"$HOME/fixture-ready\" && [[ \"$marker\" = svault-host-exit-fixture-v1 ]] || exit 8\n"
+    );
+    list_files_many_with(distro, queries, &setup, deadline)
 }
 
 /// [`list_files_many`] 的脚本：每族先打 `B\t<序号>\0`，再是 `find -print0` 的路径，
