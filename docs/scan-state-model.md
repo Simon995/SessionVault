@@ -101,7 +101,7 @@ pub enum ParseQuality {
 
 ### Remote SSH 归属重投影
 
-Remote SSH 接入将 `PARSER_REVISION` 提升到 6，按 endpoint 隔离 Claude Desktop Remote SSH 转录的 cwd。已记录旧 revision、文件仍可读且调度器传入 `PARSER_STALE` 时，走全文读取、指纹核验和 `Projection::Reparse`，未变字节也更新归属；不能只全读后走 `Append`。旧状态未记录 revision 或源已消失时，不声称 bump 自动修复。源已消失但事件保留原始 cwd 与 source_path 时，可用 `recompute_attribution`，该操作不冒充完整解析器升级。详见 [归属契约](remote-ssh-attribution.md)。
+Remote SSH 归属引入时将 `PARSER_REVISION` 提升到 6，按 Claude 来源路径中的 `ssh-<uuid>` 段隔离转录记录的 cwd。已记录旧 revision、文件仍可读且调度器传入 `PARSER_STALE` 时，走全文读取、指纹核验和 `Projection::Reparse`，未变字节也更新归属；不能只全读后走 `Append`。旧状态未记录 revision 或源已消失时，不声称 bump 自动修复。源已消失但事件保留原始 cwd 与 source_path 时，可用 `recompute_attribution`，该操作不冒充完整解析器升级。详见 [归属契约](remote-ssh-attribution.md)。
 
 ### 控制面过滤与游标连续性（2026-11-10）
 

@@ -151,13 +151,14 @@ impl Fixture {
         misses: HashMap<String, (String, i64)>,
         decision_secs: i64,
     ) -> (PathBuf, Manifest) {
-        self.configured_manifest(name, archive_present, misses, decision_secs, |_| ())
+        let archive_body = archive_present.then(|| claude("ssh-archive", WORK, 19));
+        self.configured_manifest(name, archive_body.as_deref(), misses, decision_secs, |_| ())
     }
 
     fn configured_manifest(
         &self,
         name: &str,
-        archive_present: bool,
+        archive_body: Option<&[u8]>,
         misses: HashMap<String, (String, i64)>,
         decision_secs: i64,
         configure: impl FnOnce(&mut Manifest),
@@ -186,11 +187,12 @@ impl Fixture {
                             include_bytes!("synthetic-ssh-codex.jsonl.zst"),
                         ),
                     ),
-                    ARCHIVE if archive_present => (
-                        receipt(&dir, i, false, &claude("ssh-archive", WORK, 19)),
+                    ARCHIVE => (
+                        archive_body.map_or(Receipt::ConfirmedAbsent, |body| {
+                            receipt(&dir, i, false, body)
+                        }),
                         Receipt::ConfirmedAbsent,
                     ),
-                    ARCHIVE => (Receipt::ConfirmedAbsent, Receipt::ConfirmedAbsent),
                     _ => (Receipt::Unknown, Receipt::Unknown),
                 };
                 Pair {
@@ -588,6 +590,143 @@ fn full_rounds() {
     assert_eq!(traces[0], traces[1]);
 }
 
+#[test]
+fn ssh_endpoint_archive_guard() {
+    const SECOND_ENDPOINT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let fixture = Fixture::new();
+    let (db, store) = fixture.databases();
+    store.register_project_root(LOCAL_ROOT, RootSource::Scan);
+    store.register_project_root(WSL_ROOT, RootSource::Scan);
+    let clock = super::super::now_unix_secs() as i64;
+    let body = claude("ssh-second", LOOSE, 19);
+    let second_path = format!("Q:/synthetic/.claude/projects/ssh-{SECOND_ENDPOINT}/active.jsonl");
+    let configure = |manifest: &mut Manifest| {
+        manifest.pairs[ARCHIVE].source.path = PathBuf::from(&second_path);
+    };
+    let (dir, seed) = fixture.configured_manifest(
+        "endpoint-seed",
+        Some(&body),
+        HashMap::new(),
+        clock,
+        configure,
+    );
+    let (result, _) = fixture.round(&db, &store, &dir, &seed);
+    assert_eq!(result.scanned_files, 4);
+    let (dir, warm) = fixture.configured_manifest(
+        "endpoint-warm",
+        Some(&body),
+        HashMap::new(),
+        clock,
+        configure,
+    );
+    fixture.round(&db, &store, &dir, &warm);
+    let misses = store.probe_misses();
+    assert_eq!(misses[LOOSE].0, "none");
+    let baseline = snapshot(&fixture);
+    assert!(baseline.rows["archived_sources"].is_empty());
+    assert_eq!(baseline.rows["source_sync_state"].len(), 4);
+
+    let verify_attribution = || {
+        for (pair, id, workspace, root, count) in [
+            (
+                ACTIVE,
+                "ssh-active",
+                format!("ssh:{SSH}"),
+                format!("ssh:{SSH}:{LOOSE}"),
+                11,
+            ),
+            (LOCAL, "local-control", "local".into(), LOOSE.into(), 13),
+            (
+                ARCHIVE,
+                "ssh-second",
+                format!("ssh:{SECOND_ENDPOINT}"),
+                format!("ssh:{SECOND_ENDPOINT}:{LOOSE}"),
+                19,
+            ),
+        ] {
+            let source = &seed.pairs[pair].source;
+            let view = store
+                .read_session(
+                    source.source_type,
+                    &source.source_location,
+                    source.path.to_str().unwrap(),
+                    id,
+                )
+                .unwrap();
+            assert_eq!(view.skipped, 0);
+            let usage: Vec<_> = view
+                .events
+                .iter()
+                .filter_map(|ev| ev.usage.map(|usage| (ev, usage.input)))
+                .collect();
+            assert_eq!(usage.len(), 1);
+            let (event, input) = usage[0];
+            assert_eq!(event.source_location, SourceLocation::Local);
+            assert_eq!(event.cwd.as_deref(), Some(LOOSE));
+            assert_eq!(
+                event.workspace_location.as_deref(),
+                Some(workspace.as_str())
+            );
+            assert_eq!(event.project_root.as_deref(), Some(root.as_str()));
+            assert_eq!(input, count);
+        }
+    };
+    verify_attribution();
+
+    let (dir, unavailable) = fixture.configured_manifest(
+        "endpoint-unavailable",
+        None,
+        misses.clone(),
+        clock,
+        |manifest| {
+            configure(manifest);
+            let second = &mut manifest.pairs[ARCHIVE];
+            second.plain = Receipt::Unknown;
+            second.packed = Receipt::Unknown;
+        },
+    );
+    let (result, _) = fixture.round(&db, &store, &dir, &unavailable);
+    assert_eq!(result.scanned_files, 3);
+    assert_eq!(result.archived_files, 0);
+    assert_eq!(result.pruned_files, 0);
+    snapshot(&fixture).unchanged_from(&baseline);
+
+    let (dir, recovered) = fixture.configured_manifest(
+        "endpoint-recovered",
+        Some(&body),
+        misses.clone(),
+        clock,
+        configure,
+    );
+    let (result, _) = fixture.round(&db, &store, &dir, &recovered);
+    assert_eq!(result.scanned_files, 4);
+    snapshot(&fixture).unchanged_from(&baseline);
+
+    let (dir, absent) =
+        fixture.configured_manifest("endpoint-confirmed-absent", None, misses, clock, configure);
+    let (result, _) = fixture.round(&db, &store, &dir, &absent);
+    assert_eq!(result.scanned_files, 3);
+    assert_eq!(result.archived_files, 1);
+    let idx = read_db(&fixture.index_path);
+    assert_eq!(
+        query(&idx, "SELECT path FROM archived_sources"),
+        vec![vec![Value::Text(second_path)]]
+    );
+    let acked = query(&idx, "SELECT source_path FROM source_sync_state WHERE desired_token IS NOT NULL AND desired_token=index_ack_token AND desired_token=store_ack_token ORDER BY source_path");
+    let mut expected =
+        [ACTIVE, LOCAL, WSL].map(|pair| seed.pairs[pair].source.path.to_str().unwrap());
+    expected.sort_unstable();
+    assert_eq!(
+        acked,
+        expected.map(|path| vec![Value::Text(path.to_owned())])
+    );
+    let after = snapshot(&fixture);
+    assert_eq!(after.rows["source_sync_state"].len(), 3);
+    assert_eq!(after.rows["usage_facts"], baseline.rows["usage_facts"]);
+    verify_attribution();
+    println!("SSH_ENDPOINT_ARCHIVE_PASS unavailable=0 recovered=0 confirmed_absent=1");
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostDiscovery {
@@ -604,6 +743,7 @@ fn host_exit_archive_guard() {
     assert_eq!(report.wsl_unreachable.len(), 1);
     let distro = report.wsl_unreachable[0].strip_prefix("wsl:").unwrap();
     assert!(distro.starts_with("SvaultFixtureUnregistered-"));
+    let archive_body = claude("ssh-archive", WORK, 19);
     for (label, location, keys) in [
         (
             "wsl",
@@ -620,12 +760,22 @@ fn host_exit_archive_guard() {
         let configure = |manifest: &mut Manifest| {
             manifest.pairs[ARCHIVE].source.source_location = location.clone();
         };
-        let (dir, manifest) =
-            fixture.configured_manifest("active", true, HashMap::new(), clock, configure);
+        let (dir, manifest) = fixture.configured_manifest(
+            "active",
+            Some(&archive_body),
+            HashMap::new(),
+            clock,
+            configure,
+        );
         let (result, _) = fixture.round(&db, &store, &dir, &manifest);
         assert_eq!(result.scanned_files, 4);
-        let (dir, manifest) =
-            fixture.configured_manifest("settled", true, HashMap::new(), clock, configure);
+        let (dir, manifest) = fixture.configured_manifest(
+            "settled",
+            Some(&archive_body),
+            HashMap::new(),
+            clock,
+            configure,
+        );
         fixture.round(&db, &store, &dir, &manifest);
         let misses = store.probe_misses();
         assert_eq!(misses[LOOSE].0, "none");
@@ -636,7 +786,7 @@ fn host_exit_archive_guard() {
         assert!(baseline.rows["archived_sources"].is_empty());
 
         let (dir, manifest) =
-            fixture.configured_manifest("unreachable", false, misses.clone(), clock, |m| {
+            fixture.configured_manifest("unreachable", None, misses.clone(), clock, |m| {
                 configure(m);
                 m.unreachable_from_host = keys;
             });
@@ -646,7 +796,7 @@ fn host_exit_archive_guard() {
         snapshot(&fixture).unchanged_from(&baseline);
 
         let (dir, manifest) =
-            fixture.configured_manifest("confirmed-absent", false, misses, clock, configure);
+            fixture.configured_manifest("confirmed-absent", None, misses, clock, configure);
         let (result, _) = fixture.round(&db, &store, &dir, &manifest);
         assert_eq!(result.archived_files, 1);
         let after = snapshot(&fixture);
