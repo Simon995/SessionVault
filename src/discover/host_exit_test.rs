@@ -1,6 +1,8 @@
 //! Opt-in Windows test. All filesystem requests are scoped to explicit fixtures.
 #![allow(clippy::disallowed_methods)] // Check fixture containment and read its marker, not production data.
-use super::{discover_local_config, discover_wsl_locations, home_rel_base, SourceRef};
+use super::{
+    discover_local_config, discover_wsl_locations, home_rel_base, DiscoveryOutcome, SourceRef,
+};
 use crate::attribution::RootSource;
 use crate::deadline::Deadline;
 use crate::discovery::{probe_path, Probe};
@@ -19,20 +21,19 @@ fn deadline() -> Deadline {
 }
 
 fn local_discovery(home: &Path) -> (Vec<SourceRef>, Vec<String>) {
-    let mut sources = Vec::new();
-    let mut unreachable = Vec::new();
+    let mut outcome = DiscoveryOutcome::default();
     for desc in catalog::builtin_descriptors() {
         if let Some(base) = home_rel_base(desc.source_type) {
             discover_local_config(
-                &mut sources,
-                &mut unreachable,
+                &mut outcome,
                 SourceMode::AppendLog,
                 &desc,
                 &home.join(base),
+                None,
             );
         }
     }
-    (sources, unreachable)
+    (outcome.sources, outcome.unreachable)
 }
 
 fn bridge_discovery(distro: &str, home: &str, empty: bool) -> (Vec<SourceRef>, Vec<String>) {

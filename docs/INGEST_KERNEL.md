@@ -416,7 +416,8 @@ Cursor {
 | `catalog()`                                       | 无入参，返回 `Vec<ProviderDescriptor>`                                        | 当前内置描述符；配置根读取环境变量，尚未接 `user_config` |
 | `discover()` / `discover_local()`                 | 无入参，返回 `Result<Vec<SourceRef>>`                                         | 全来源发现 / 仅本地发现，不读正文                        |
 | `discover_transcripts()` / `discover_snapshots()` | 无入参，返回相应来源清单                                                      | 分开会话与状态制品                                       |
-| `discover_transcripts_reported(deadline)`         | 返回 `DiscoveryOutcome`                                                       | 显式报告哪些位置没问成；依发现结果清存量的调用方须用它   |
+| `discover_transcripts_reported(deadline)`         | 返回 `DiscoveryOutcome`                                                       | 会话发现，按物理位置保护缺席清理                         |
+| `discover_transcripts_by_source(deadline)`        | 返回 `DiscoveryOutcome`                                                       | 会话发现，须同时消费位置级和[来源级回执](scan-state-model.md#按来源结算缺席) |
 | `discover_project_snapshots(roots, deadline)`     | 已确认的项目根与预算，返回 `ProjectSnapshotOutcome`                           | 项目指令快照发现，保留无法探测的状态                     |
 | `scan(source, cursor_in, profile, roots)`         | `&SourceRef`、`Option<Cursor>`、`Profile`、`Arc<RootRegistry>` → `ScanResult` | 单来源扫描；空注册表表示无法归属，不退回 cwd 猜根        |
 

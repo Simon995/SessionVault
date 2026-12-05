@@ -331,13 +331,21 @@ Windows 上一个**未挂载的盘符**返回 `ERROR_PATH_NOT_FOUND`（raw 3）�
 「这个 location 本轮零文件」当成「用户把它清空了」—— **实测一次 WSL 变慢删掉
 369 个文件的会话与派生事实**。
 
-现为 `DiscoveryOutcome { sources, unreachable }`，没问成的位置**整个**不 prune
-（不能只跳过兜底条目：一个发行版可能一族 `find` 成功、另一族失败，那时 `kept` 里
-已有它的**部分**路径）。
+### 按来源结算缺席
 
-**本地遍历同样算**：`read_dir` / 目录项 / `file_type` 的错误也是「没问成」。
-⚠️ `NotFound` **不算** —— 目录不存在是事实，把它报成不可达会让每个没装某 CLI 的
-用户永久带着一个「不可达」位置、prune 全被禁掉。
+`DiscoveryOutcome` 同时给出 `sources`、`unreachable` 和 `unknown_sources`。需要逐来源清理的会话索引调用 `session_vault::discover_transcripts_by_source(deadline)`，并一起应用两组保护回执。
+
+| 本轮回执 | 清理判据 |
+| --- | --- |
+| `unreachable` 含物理位置，或含覆盖它的 `wsl:*` | 整个位置暂缓，即使成功发现了其中一部分来源。 |
+| 物理位置可达，`unknown_sources` 含该逻辑来源键 | 只暂缓该来源的缺席清理和归档；同位置的其他来源仍按各自结果结算。调用方别把未知来源计成成功读取。 |
+| 位置和来源均无保护回执，且来源不在成功枚举结果内 | 仅在该来源属于本轮完整枚举范围时，才可按确认缺席处理。 |
+
+`unknown_sources: Vec<String>` 每项是含三个字符串的 JSON 数组文本，依次为 QuotaBar `source_sync_state` 的 `(provider, location, source_path)` 三列，例如 `["claude","local","/fixture/a.jsonl"]`。用 `encode_discovery_source_key` 和 `decode_discovery_source_key`，按解码后的三列相等匹配。`provider` 采用索引拼写 `claude`、`codex`、`cursor`、`gemini`、`antigravity_cli`、`jsonl`。`location` 取 `SourceLocation::as_key()` 的物理位置 `local` 或 `wsl:<distro>`。`source_path` 用 `SourceRef.path.to_string_lossy()` 的原逻辑拼写，Codex `.zst` 折回逻辑路径。路径不另行规范化，SSH 的 `workspace_location` 也不能充当物理位置。接入层已有逐来源的权限、超时或端点不可达回执时，可用同一编码并入本轮保护集合。收到格式错误的键时须暂停缺席清理并报告错误。
+
+本机可定位到文件的类型探测失败走来源级。递归时需要另一次探测确认该路径是文件，后者不能排除子树时仍走位置级。配置根、整目录、没有可识别路径的目录项、DSH 发现失败和 WSL 枚举批次失败继续按位置报告。只有探测确认 `Absent` 才表示缺席。普通件或压缩件出现来源级未知时保护同一个逻辑源并暂停选择物理件。
+
+`discover_transcripts_reported` 等既有发现入口继续按位置报失败，其 `unknown_sources` 为空。旧版库没有该字段，版本适配按空集合处理并保留旧版 `unreachable` 语义。Rust 原有函数签名和读取既有字段的调用方式可继续使用，外部若用 `DiscoveryOutcome` 字面量构造或穷举解构，升级后须纳入新字段或使用 `..`。现有 CLI 的发现输出、总库 schema 和 `SourceMode` 值域沿用现有契约。
 
 **换算不出来也是「没问成」**：`/mnt/<drive>/…` 在挂载表为空时**不能**落回本机探测
 （那在 Windows 上是当前盘根的相对路径，要么探不到、要么误中真实存在的 `\mnt\…`），
