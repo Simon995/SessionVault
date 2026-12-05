@@ -196,6 +196,23 @@ impl ByteSource for ReplayBytes {
     )
 
 
+def host_discovery_evidence(path):
+    path = path.resolve(strict=True)
+    assert path.is_relative_to(WORK.parent)
+    check_ordinary(path, False)
+    output = path.read_text(encoding="utf-8")
+    assert "HOST_EXIT_PASS " in output and "test result: ok. 1 passed;" in output
+    reports = re.findall(r"HOST_EXIT_DISCOVERY (\{[^\n]+\})", output)
+    assert len(reports) == 1
+    report = json.loads(reports[0])
+    assert set(report) == {"wsl_unreachable", "unc_unreachable"}
+    assert report["unc_unreachable"] == ["local"]
+    assert len(report["wsl_unreachable"]) == 1 and re.fullmatch(
+        r"wsl:SvaultFixtureUnregistered-[A-Za-z0-9_]+", report["wsl_unreachable"][0]
+    )
+    return reports[0].encode()
+
+
 def run(args):
     consumer = args.consumer.resolve(strict=True)
     assert (
@@ -304,6 +321,20 @@ def run(args):
             ],
         ),
     }
+    if args.host_exit_log is not None:
+        evidence = host_discovery_evidence(args.host_exit_log)
+        write_owned(source / "src-tauri/host-exit-discovery.json", evidence)
+        print(
+            f"HOST_EXIT_EVIDENCE_SHA256={hashlib.sha256(evidence).hexdigest()}",
+            flush=True,
+        )
+        expected["ARCHIVE_GUARD"] = (
+            "host_exit_archive_guard",
+            [
+                f"HOST_EXIT_ARCHIVE_PASS {kind} unreachable=0 confirmed_absent=1"
+                for kind in ("wsl", "unc")
+            ],
+        )
     for label, (filter_name, markers) in expected.items():
         test = TEST_FILTER + "cases::" + filter_name
         outcome = subprocess.run(
@@ -334,6 +365,11 @@ def main():
         type=Path,
         required=True,
         help="read-only source of the pinned Git object",
+    )
+    parser.add_argument(
+        "--host-exit-log",
+        type=Path,
+        help="also feed the captured WSL/UNC unreachable verdicts to the archive guard test",
     )
     return run(parser.parse_args())
 
