@@ -1981,7 +1981,6 @@ fn only_row<'a>(rows: &'a [Value], kind: &str) -> &'a Value {
     selected[0]
 }
 
-#[cfg(windows)]
 fn event_contents(rows: &[Value]) -> Vec<&str> {
     rows_by_kind(rows, "event")
         .into_iter()
