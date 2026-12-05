@@ -7700,14 +7700,13 @@ mod tests {
     }
 
     /// 实机：`sync_snapshots`（`svault sync-snapshots` 的入口，TumeFlow 经它同步快照）每轮每个发行版只起一次 `wsl.exe`，
-    /// 首次、没变、有一个变了都一样，且照常认出变化。需 Windows + WSL，且置 `SVAULT_WSL_IT=1`，
+    /// 首次、没变、有一个变了都一样，且照常认出变化。
     /// 单独跑（`--test-threads=1`）。夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn sync_snapshots_reads_a_distro_in_one_wsl_call_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let distro = crate::wsl::list_distros(crate::deadline::Deadline::unbounded())
             .unwrap()
             .into_iter()
@@ -8047,12 +8046,10 @@ mod tests {
     }
 
     /// 实机：经 OS 密钥链换钥（家里那台 Windows 走的就是这条）。用测试专用的服务名，不碰
-    /// `session-vault` 的真条目；只删本测试建的两个条目。需置 `SVAULT_KEYCHAIN_IT=1`。
+    /// `session-vault` 的真条目；只删本测试建的两个条目。
     #[test]
+    #[ignore = "requires a working OS keychain"]
     fn rekey_through_the_os_keychain_it() {
-        if std::env::var("SVAULT_KEYCHAIN_IT").is_err() {
-            return;
-        }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -13042,8 +13039,8 @@ mod project_identity_tests {
     /// `no_identity` 改名时会红，而那不是缺陷；前者钉的是**能不能分辨**，
     /// 那才是这条护栏存在的理由。逐个的字面量由下面 `as_str` 那条钉。
     ///
-    /// ⚠️ `wsl:no-such-distro:/…` 在**两个平台上都**走不通（Windows 上
-    /// `WSL_E_DISTRO_NOT_FOUND`，非 Windows 上 `stub_on_non_windows!` 直接 `Err`）
+    /// ⚠️ `wsl:no-such-distro:/…` 在**两个平台上都**走不通（Windows 单测隔离 WSL 进程，
+    /// 非 Windows 上 `stub_on_non_windows!` 直接 `Err`）
     /// —— 本仓「只在一个平台上编译的代码等于没有编译过」那条的测试侧对应物。
     #[test]
     fn the_three_ways_to_have_no_identity_are_told_apart() {

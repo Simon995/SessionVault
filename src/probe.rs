@@ -1644,6 +1644,7 @@ mod tests {
     /// 死掉的 UNC 主机同样不是「这里没有」—— 实测 raw 53（`ERROR_BAD_NETPATH`）
     /// 也被映射成 `NotFound`。这条不枚举错误码，靠的是同一条「根要可达」判据。
     #[test]
+    #[ignore = "probes an unavailable UNC host through the Windows network stack"]
     #[cfg(windows)]
     fn a_dead_unc_host_is_unknown_not_absent() {
         let p = std::path::Path::new(r"\\no-such-host-xyz-quotabar\share\f.txt");

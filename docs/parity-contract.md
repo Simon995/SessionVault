@@ -260,7 +260,7 @@ step 3 的增量正确性拆成三层独立验证，**两层在本机即可跑**
 - **L2 · 增量保真层（`tests/incremental_parity_it.rs`，本机可跑）**：对真实本地 Claude/Codex 文件，
   `parse_lines`「整文件一次解」vs「在多个行边界分块、第二块带第一块 `CodexState` 续解」→ 拼接后
   **逐字段（JSON 序列化）比对**。证明 **分块解 == 整解**（尤其 Codex 累计 token 跨块续传）。
-  跑法：`SVAULT_PARITY_IT=1 cargo test --test incremental_parity_it -- --nocapture`。
+  跑法：`cargo test --locked --test incremental_parity_it -- --ignored --nocapture`。
   实测（2026-06-14，真实本机）：**20 本地文件（codex 12）、18106 事件，全部一致**。
 - **L3 · QuotaBar 桥接层（`svault_bridge::index_tests`，CI 跑）**：`parse_complete` 分块带状态续解
   vs 整解，专测 `CodexParserState ⇄ CodexState` 双向桥接的累计 token 续传。跑法：

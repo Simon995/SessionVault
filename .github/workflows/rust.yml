@@ -1,0 +1,58 @@
+name: Rust checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            host: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            host: x86_64-pc-windows-msvc
+    env:
+      RUST_VERSION: '1.97.0'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust and lint tools
+        run: |
+          toolchain="$RUST_VERSION-${{ matrix.host }}"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          rustc +"$toolchain" --version
+          cargo +"$toolchain" --version
+      - name: Record dependency lock digest
+        run: sha256sum Cargo.lock
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check default binaries
+        run: cargo check --locked --bins
+      - name: Check store binaries
+        run: cargo check --locked --bins --features store
+      - name: Clippy (all targets and features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test (store)
+        run: |
+          bindings="$RUNNER_TEMP/svault-empty-bindings.json"
+          printf '%s\n' '{"schemaVersion":1,"bindings":[]}' > "$bindings"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            bindings=$(cygpath -m "$bindings")
+          fi
+          SVAULT_SESSION_BINDINGS="$bindings" cargo test --locked --features store

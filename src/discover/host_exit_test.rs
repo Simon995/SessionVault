@@ -82,7 +82,7 @@ fn unc_home(prefix: &str, home: &str) -> PathBuf {
 #[test]
 #[ignore = "requires explicit synthetic WSL and Windows fixtures"]
 fn real_wsl_unc_and_identity_exits() {
-    assert_eq!(std::env::var("SVAULT_WSL_IT").as_deref(), Ok("1"));
+    let _live_wsl = wsl::live_wsl_test();
     let distro = std::env::var("SVAULT_HOST_EXIT_DISTRO").unwrap();
     let home = std::env::var("SVAULT_HOST_EXIT_WSL").unwrap();
     let windows = PathBuf::from(std::env::var_os("SVAULT_HOST_EXIT_WINDOWS").unwrap());

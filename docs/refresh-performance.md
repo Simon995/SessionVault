@@ -146,7 +146,7 @@ uv run --with zstandard python scripts/test_wsl_compressed_cache.py
 
 8 根混合 sweep 含 3 个标准仓（含无 origin 仓）、2 个相对/绝对路径 linked worktree、1 个 submodule、1 个普通目录与 1 个已删 checkout；6 轮耗时全距为旧臂 4979.263–5320.534 ms、新臂 259.280–285.736 ms（类型别名提取前的同构候选轮 `wsl-identity-ab-20261116-clean.json` 亦保留，8 根中位降低 94.35%）。独立 `diagnostic_smoke`（`SVAULT_LOG=sv-wsl=debug`）验证输出 1 条 `identity batch`（`roots=8 snapshots=19 result=ok`）与 8 条 `identity completed`，无原始路径或 remote URL 泄露。以上百分比描述合成夹具上的身份探测子阶段，不外推为生产整轮刷新百分比。
 
-首次实跑在含单引号、`$`、反引号与中文的合成目录上立即暴露出 `71c58ff` 旧臂既有缺陷并退出 1（原始失败报告 `wsl-identity-ab-20261116.json` 保留，`complete=false`）：旧 `wsl::read_file_at` 唯一仍使用 `wsl.exe -d <distro> -- bash -c <script>`，缺少 `--exec` 时先经发行版默认 shell 二次解析 argv，导致引号错配退出 2（`unexpected EOF while looking for matching '''`）。现已将 `read_file_at` 收口至 `run_bash_stdin`（stdin 单层 `bash` + `cat --`），经 `special_chars_smoke`（单桥 209.844 ms）与 `SVAULT_WSL_IT=1` 实机集成测试双路验证通过。复跑与驱动自检命令：
+首次实跑在含单引号、`$`、反引号与中文的合成目录上立即暴露出 `71c58ff` 旧臂既有缺陷并退出 1（原始失败报告 `wsl-identity-ab-20261116.json` 保留，`complete=false`）：旧 `wsl::read_file_at` 唯一仍使用 `wsl.exe -d <distro> -- bash -c <script>`，缺少 `--exec` 时先经发行版默认 shell 二次解析 argv，导致引号错配退出 2（`unexpected EOF while looking for matching '''`）。现已将 `read_file_at` 收口至 `run_bash_stdin`（stdin 单层 `bash` + `cat --`），经 `special_chars_smoke`（单桥 209.844 ms）与实机集成测试双路验证通过。该实机用例现在以 `cargo test --locked --lib wsl_read_file_at_and_probe_git_roots_special_chars_it -- --ignored --test-threads=1` 单独运行。驱动复跑与自检命令：
 
 ```bash
 uv run python scripts/test_wsl_identity_driver.py

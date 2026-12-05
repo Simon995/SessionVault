@@ -3622,17 +3622,17 @@ mod tests {
         );
         // ⚠️ 反面：不给 --after-seq 时多会话是合法的，这道闸不该顺手把它也拦掉。
         // 只写正面的话，「一律退 2」也能让上面那条绿。
-        // （这里只验它**没在校验这一步**退 2；后续因缺 store 退 1 是另一回事。）
-        assert_ne!(
+        // 路径中的 NUL 保证后续打开失败，不会探测一个机器上可能真实存在的库。
+        assert_eq!(
             run_sessions_read(
                 two,
                 100,
                 None,
-                Some(PathBuf::from("/nonexistent/x.db")),
+                Some(PathBuf::from("fixture\u{0}.db")),
                 AllStoresArgs::default()
             ),
-            2,
-            "没给 --after-seq 的多会话不该被这道闸拦"
+            1,
+            "合法的多会话参数应走到打开库失败，而不是被参数校验拦下"
         );
     }
 

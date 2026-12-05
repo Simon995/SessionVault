@@ -51,12 +51,44 @@ pub fn spawn_count() -> usize {
 
 static WSL_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 所有 `wsl.exe` 都经这里启动，计数才不漏。
+/// 所有生产 `wsl.exe` 调用都经这里启动，计数才不漏。
 #[cfg(windows)]
 fn spawn(cmd: &mut std::process::Command) -> Result<std::process::Child, String> {
+    #[cfg(test)]
+    if !LIVE_WSL_TEST.with(|live| live.get()) {
+        return Err(ISOLATED_SPAWN_FAILURE.into());
+    }
     WSL_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cmd.spawn()
         .map_err(|e| format!("spawn wsl.exe failed: {e}"))
+}
+
+// 单测只替换系统进程这一层，保留上游的分派、错误包装和三态判决。正式构建无此接缝。
+// 只有已标 #[ignore] 的实机用例可在自己的线程中临时恢复真实进程。
+#[cfg(all(test, windows))]
+pub(crate) const ISOLATED_SPAWN_FAILURE: &str =
+    "spawn wsl.exe failed: isolated unit test transport";
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static LIVE_WSL_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+#[must_use]
+pub(crate) struct LiveWslTest(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(all(test, windows))]
+impl Drop for LiveWslTest {
+    fn drop(&mut self) {
+        LIVE_WSL_TEST.with(|live| live.set(false));
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn live_wsl_test() -> LiveWslTest {
+    LIVE_WSL_TEST.with(|live| assert!(!live.replace(true), "nested real WSL test"));
+    LiveWslTest(std::marker::PhantomData)
 }
 
 // ───────────────────────────── 实时层（Windows 专属） ─────────────────────────────
@@ -1921,15 +1953,14 @@ mod tests {
     }
 
     /// 实机：批量的每族答案与逐族单独问逐字节相同，且整批只起一次 `wsl.exe`；一族 `find` 失败
-    /// 不连累别族。需 Windows + WSL，且置 `SVAULT_WSL_IT=1`，单独跑（`--test-threads=1`）。
+    /// 不连累别族。单独跑（`--test-threads=1`）。
     ///
     /// 夹具建在 Windows 临时目录，发行版经 `/mnt/<盘>` 读 —— 不往发行版里写，也不从这边删它的文件。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn list_files_many_agrees_with_one_call_per_family_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let distro = list_distros(unbounded())
             .unwrap()
@@ -2063,11 +2094,10 @@ mod tests {
 
     /// 合成文件只建在本仓 target 下，经挂载路径只读，不碰发行版文件或真实来源。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn read_whole_binary_large_missing_and_deadline_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let distro = list_distros(unbounded())
             .unwrap()
@@ -2323,30 +2353,41 @@ mod tests {
     }
 
     /// 实机集成测试：验证 `stat` + `read_range`（含 `start>0` 增量 tail）打通真实
-    /// `wsl.exe`。用 `/tmp` 一次性文件（**非**会话数据），用完即删。
-    ///
-    /// 默认跳过——需 Windows+WSL 实机且置 `SVAULT_WSL_IT=1` 才跑（普通 `cargo test`
-    /// 不 spawn wsl.exe）。这正是冷扫覆盖不到的 `read_range(start>0)` 支线的兜底验证。
+    /// `wsl.exe`。合成文件建在 Windows 侧，发行版只读。覆盖冷扫不会走的增量尾读支线。
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn wsl_stat_and_read_range_roundtrip_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
-        let distros = list_distros(crate::deadline::Deadline::unbounded()).expect("list_distros");
+        let _live_wsl = live_wsl_test();
+        let deadline = crate::deadline::Deadline::unbounded();
+        let distros = list_distros(deadline).expect("list_distros");
         let distro = distros
             .iter()
             .find(|d| is_user_distro(d))
             .expect("need at least one user distro");
-
-        let path = "/tmp/svault-it-roundtrip.txt";
-        // 写 18 字节："line1\nline2\nline3\n"。
-        run_bash_stdin(
-            distro,
-            &format!("set -eu\nprintf 'line1\\nline2\\nline3\\n' > {path}\n"),
-            crate::deadline::Deadline::unbounded(),
-        )
-        .expect("write throwaway file");
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&parent).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = parent.join(format!("wsl-roundtrip-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let host_path = dir.join("roundtrip.txt");
+        std::fs::write(&host_path, b"line1\nline2\nline3\n").unwrap();
+        let script = format!(
+            "set -eu\nwslpath -a -u \"{}\"\n",
+            shell_escape(&dir.to_string_lossy())
+        );
+        let output = run_bash_stdin(distro, &script, deadline).unwrap();
+        assert!(output.status.success(), "wslpath failed: {output:?}");
+        let mounted = String::from_utf8(output.stdout).unwrap();
+        let mounted = mounted.trim_end_matches(['\r', '\n']);
+        assert!(
+            mounted.starts_with('/'),
+            "not an absolute WSL path: {mounted:?}"
+        );
+        let path = &format!("{mounted}/roundtrip.txt");
 
         let (size, mtime) = stat(distro, path, crate::deadline::Deadline::unbounded())
             .expect("stat ok")
@@ -2397,21 +2438,14 @@ mod tests {
 
         // 不存在文件 → stat 返回 None（exit-7 哨兵）。
         assert!(
-            stat(
-                distro,
-                "/tmp/svault-it-does-not-exist-xyz.txt",
-                crate::deadline::Deadline::unbounded()
-            )
-            .expect("stat missing ok")
-            .is_none(),
+            stat(distro, &format!("{mounted}/absent.txt"), deadline)
+                .expect("stat missing ok")
+                .is_none(),
             "missing file should stat to None"
         );
 
-        let _ = run_bash_stdin(
-            distro,
-            &format!("rm -f {path}\n"),
-            crate::deadline::Deadline::unbounded(),
-        );
+        std::fs::remove_file(host_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -2523,11 +2557,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real WSL and a mounted Windows fixture directory"]
     #[cfg(windows)]
     fn wsl_read_file_at_and_probe_git_roots_special_chars_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = live_wsl_test();
         let distros = list_distros(crate::deadline::Deadline::unbounded()).expect("list_distros");
         let distro = distros
             .iter()

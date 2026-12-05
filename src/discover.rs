@@ -1231,18 +1231,21 @@ mod tests {
 
         let mut out = Vec::new();
         let mut unreachable = Vec::new();
-        // 非 Windows 构建下 discover_wsl 是空实现，这里只钉「签名带得出这个信息」
-        // 以及哨兵的含义 —— 真实失败路径由 Windows 侧的 `list_distros` 覆盖。
         discover_wsl(
             &mut out,
             &mut unreachable,
             SourceMode::AppendLog,
             crate::deadline::Deadline::unbounded(),
         );
-        assert!(
-            unreachable.iter().all(|u| u.starts_with("wsl:")),
-            "位置键必须是 wsl:<distro> 或全量哨兵 wsl:*，调用方按它匹配"
-        );
+        assert!(out.is_empty());
+        if cfg!(windows) {
+            assert_eq!(unreachable, [UNREACHABLE_ALL_WSL]);
+        } else {
+            assert!(
+                unreachable.is_empty(),
+                "非 Windows 不支持 WSL 发现，不算没问成"
+            );
+        }
         assert_eq!(
             UNREACHABLE_ALL_WSL, "wsl:*",
             "全量哨兵的字面值是跨仓契约：QuotaBar 按它决定跳过所有 WSL 位置"
@@ -1315,9 +1318,7 @@ mod tests {
     /// 一模一样。调用方（记忆源枚举）据此决定要不要蒸馏这个项目的指令文件，
     /// 于是一次瞬时故障 = 这个项目的规则**静默不进记忆**。
     ///
-    /// 驱动方式：一个**不存在的发行版**（`wsl.exe` 约 0.1s 失败），与
-    /// `unreachable_client()` / `WSL_E_DISTRO_NOT_FOUND` 是同一个手法 ——
-    /// 打真实路径，而不是断言某个 helper 返回什么。
+    /// 走真实分派路径；Windows 单测在进程边界返回启动失败，非 Windows 的 WSL 接口返回不可用。
     #[test]
     fn a_probe_that_could_not_be_made_is_not_reported_as_absent() {
         let roots = [ProjectSnapshotRoot {
@@ -1515,13 +1516,12 @@ mod tests {
 
     /// 实机：发现会话来源时，一个发行版只起一次 `wsl.exe`（另加一次列发行版）——
     /// QuotaBar 按规则 2 提的【3】（2026-10-10）。只读真实的会话目录，不建也不删任何东西。
-    /// 需 Windows + WSL，且置 `SVAULT_WSL_IT=1`，单独跑（`--test-threads=1`）：数的是全进程的启动次数。
+    /// 单独跑（`--test-threads=1`）：数的是全进程的启动次数。
     #[test]
+    #[ignore = "requires real WSL and reads installed session directories"]
     #[cfg(windows)]
     fn transcript_discovery_spawns_one_wsl_call_per_distro_it() {
-        if std::env::var("SVAULT_WSL_IT").is_err() {
-            return;
-        }
+        let _live_wsl = crate::wsl::live_wsl_test();
         let unbounded = crate::deadline::Deadline::unbounded;
         let user_distros = crate::wsl::list_distros(unbounded())
             .unwrap()

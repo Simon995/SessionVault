@@ -99,7 +99,7 @@ Windows 本地样本取自当天用 `lstat`、命名空间复查、真实 `.zst`
 | 根与身份 | WSL 规范形、UNC 传给根分派的结果都是同一 WSL Git 根；后者的根分派按契约走桥。独立用 UNC backend 直接找到 Git 根、读本地 Git config。合成内存总库对 Windows、WSL 的两个 checkout 写入相同 Git 身份，未访问配置里的远端。 |
 | 实际失败与空结果 | 确认不存在的发行版使 `wsl.exe` stat 报错、根为 `Failed`、对应 UNC 为 `Unknown`。批量 WSL 发现报 `wsl:<distro>` 不可达，UNC 配置根发现报 `local` 不可达。可达命名空间中的空来源路径则不报不可达；不能把单纯缺件或删目录当作发行版/共享故障。 |
 
-复跑：分别在 WSL 原生侧和 Windows 原生侧执行 `uv run --offline --no-project python -I scripts/prepare-host-exit-fixture.py`。前者在 `/tmp` 建新目录（需 Git、`libzstd.so.1`），后者在本仓 `target` 建新目录（需 Git、Python 3.14）。在 Windows 设置 `SVAULT_WSL_IT=1`、`SVAULT_HOST_EXIT_DISTRO=<distro>`、`SVAULT_HOST_EXIT_WSL=<linux-fixture>`、`SVAULT_HOST_EXIT_WINDOWS=<windows-fixture>`，运行：
+复跑：分别在 WSL 原生侧和 Windows 原生侧执行 `uv run --offline --no-project python -I scripts/prepare-host-exit-fixture.py`。前者在 `/tmp` 建新目录（需 Git、`libzstd.so.1`），后者在本仓 `target` 建新目录（需 Git、Python 3.14）。在 Windows 设置 `SVAULT_HOST_EXIT_DISTRO=<distro>`、`SVAULT_HOST_EXIT_WSL=<linux-fixture>`、`SVAULT_HOST_EXIT_WINDOWS=<windows-fixture>`，运行：
 
 ```bash
 cargo test --lib --features store discover::host_exit_test::real_wsl_unc_and_identity_exits -- --ignored --exact --nocapture --test-threads=1 > target/host-exit-native.log 2>&1
