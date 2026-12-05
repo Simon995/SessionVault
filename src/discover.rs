@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, Status};
 use crate::logging::tag;
-use crate::probe::ProbeBackend;
+use crate::probe::{EntryFacts, FileKind, ProbeBackend, ProbeError, Probed};
 use crate::rawevent::{SourceLocation, SourceMode, SourceType};
 use crate::Result;
 
@@ -63,6 +63,24 @@ pub fn discover_transcripts_reported(
     deadline: crate::deadline::Deadline,
 ) -> Result<DiscoveryOutcome> {
     discover_by_mode(false, SourceMode::AppendLog, false, deadline)
+}
+
+/// 会话发现的来源级版本。清理存量之前必须同时应用 `unreachable` 和 `unknown_sources`。
+/// 只按位置清理的调用方使用 [`discover_transcripts_reported`]。
+pub fn discover_transcripts_by_source(
+    deadline: crate::deadline::Deadline,
+) -> Result<DiscoveryOutcome> {
+    discover_by_mode_with(false, SourceMode::AppendLog, false, deadline, true)
+}
+
+/// 编码索引中的 `(provider, location, source_path)` 三列。保留来源原始逻辑路径的写法。
+pub fn encode_discovery_source_key(provider: &str, location: &str, path: &str) -> String {
+    serde_json::json!([provider, location, path]).to_string()
+}
+
+/// 解码 [`encode_discovery_source_key`] 的结果。坏键应阻止清理，不能当作空回执。
+pub fn decode_discovery_source_key(key: &str) -> serde_json::Result<[String; 3]> {
+    serde_json::from_str(key)
 }
 
 /// 状态文件不能写在已配置的 Antigravity CLI 源数据树中，即使本轮只扫描其他来源。
@@ -351,6 +369,9 @@ pub struct DiscoveryOutcome {
     /// 枚举完全或部分失败的位置（`local`、`wsl:<distro>` 或 `wsl:*`）。
     /// 调用方**不得**据本轮结果删除这些位置的存量，即使发现了其中部分来源。
     pub unreachable: Vec<String>,
+    /// 未能确认状态的逻辑来源键。仅来源级入口生成；整位置不可达优先。
+    /// 键格式见 [`encode_discovery_source_key`]。
+    pub unknown_sources: Vec<String>,
 }
 
 fn discover_reported(
@@ -381,8 +402,17 @@ fn discover_by_mode(
     include_antigravity: bool,
     deadline: crate::deadline::Deadline,
 ) -> Result<DiscoveryOutcome> {
-    let mut out = Vec::new();
-    let mut unreachable = Vec::new();
+    discover_by_mode_with(local_only, wanted, include_antigravity, deadline, false)
+}
+
+fn discover_by_mode_with(
+    local_only: bool,
+    wanted: SourceMode,
+    include_antigravity: bool,
+    deadline: crate::deadline::Deadline,
+    by_source: bool,
+) -> Result<DiscoveryOutcome> {
+    let mut outcome = DiscoveryOutcome::default();
     for desc in catalog::builtin_descriptors() {
         // DSH 发现的是逻辑会话目录，不按普通文件 glob 发现各物理代。
         if desc.name == crate::dsh_provider::PROVIDER_NAME {
@@ -399,96 +429,152 @@ fn discover_by_mode(
         if desc.source_type == SourceType::AntigravityCli {
             if include_antigravity {
                 match crate::antigravity::discover(root, deadline) {
-                    Ok(outcome) => {
-                        out.extend(outcome.sources);
-                        for location in outcome.unreachable {
-                            if !unreachable.contains(&location) {
-                                unreachable.push(location);
+                    Ok(found) => {
+                        outcome.sources.extend(found.sources);
+                        for location in found.unreachable {
+                            if !outcome.unreachable.contains(&location) {
+                                outcome.unreachable.push(location);
                             }
                         }
                     }
                     Err(error) => {
                         log::warn!(target: tag::DISCOVER, "{error}");
-                        if !unreachable
-                            .iter()
-                            .any(|location| location == LOCAL_LOCATION)
-                        {
-                            unreachable.push(LOCAL_LOCATION.to_string());
-                        }
+                        mark_local_unreachable(&mut outcome);
                     }
                 }
             }
             continue;
         }
-        discover_local_config(&mut out, &mut unreachable, wanted, &desc, root);
+        discover_local_config(
+            &mut outcome,
+            wanted,
+            &desc,
+            root,
+            by_source.then_some(deadline),
+        );
     }
     if wanted == SourceMode::AppendLog {
         if let Some(root) = crate::dsh_snapshot::dsh_sessions_root_from_env() {
-            discover_dsh(&root, &mut out, &mut unreachable, deadline);
+            discover_dsh(
+                &root,
+                &mut outcome.sources,
+                &mut outcome.unreachable,
+                deadline,
+            );
         }
     }
     if local_only {
         log::debug!(target: tag::DISCOVER, "skip WSL discovery: local-only mode");
     } else {
-        discover_wsl(&mut out, &mut unreachable, wanted, deadline);
+        discover_wsl(
+            &mut outcome.sources,
+            &mut outcome.unreachable,
+            wanted,
+            deadline,
+        );
     }
+    outcome.unknown_sources.sort_unstable();
+    outcome.unknown_sources.dedup();
     log::info!(
         target: tag::DISCOVER,
-        "discover done: sources={} unreachable={:?}",
-        out.len(),
-        unreachable
+        "discover done: sources={} unreachable={:?} unknown_sources={}",
+        outcome.sources.len(),
+        outcome.unreachable,
+        outcome.unknown_sources.len()
     );
-    Ok(DiscoveryOutcome {
-        sources: out,
-        unreachable,
-    })
+    Ok(outcome)
 }
 
+fn mark_local_unreachable(outcome: &mut DiscoveryOutcome) {
+    if !outcome.unreachable.iter().any(|key| key == LOCAL_LOCATION) {
+        outcome.unreachable.push(LOCAL_LOCATION.to_owned());
+    }
+}
+
+type DirectoryEntries = Probed<Vec<std::result::Result<EntryFacts, ProbeError>>>;
+
 fn discover_local_config(
-    out: &mut Vec<SourceRef>,
-    unreachable: &mut Vec<String>,
+    outcome: &mut DiscoveryOutcome,
     wanted: SourceMode,
     desc: &catalog::ProviderDescriptor,
     root: &Path,
+    source_deadline: Option<crate::deadline::Deadline>,
 ) {
-    use crate::probe::{FileKind, LocalBackend, Probed};
-    let backend = LocalBackend::rooted_at(root);
+    let backend = crate::probe::LocalBackend::rooted_at(root);
+    let deadline = source_deadline.unwrap_or_else(crate::deadline::Deadline::unbounded);
+    discover_local_config_with(
+        outcome,
+        wanted,
+        desc,
+        root,
+        source_deadline.is_some(),
+        &|path| backend.probe(path, deadline),
+        &|path| crate::probe::read_dir_entries(path, None),
+    );
+}
+
+fn discover_local_config_with(
+    outcome: &mut DiscoveryOutcome,
+    wanted: SourceMode,
+    desc: &catalog::ProviderDescriptor,
+    root: &Path,
+    by_source: bool,
+    probe: &impl Fn(&Path) -> Probed<FileKind>,
+    read_entries: &impl Fn(&Path) -> DirectoryEntries,
+) {
     for art in &desc.artifacts {
         if matches!(art.status, Status::Planned) || art.source_mode != wanted {
             continue;
         }
         let dir = root.join(&art.subdir);
         // `is_dir()` 把权限拒绝、元数据读失败都折成了「目录不在」，会误触发 prune。
-        match backend.probe(&dir, crate::deadline::Deadline::unbounded()) {
+        match probe(&dir) {
             Probed::Found(FileKind::Dir) => {}
             Probed::Found(_) | Probed::Absent => continue,
             Probed::Unknown(e) => {
                 log::warn!(target: tag::DISCOVER, "stat failed: {e}");
-                if !unreachable.iter().any(|key| key == LOCAL_LOCATION) {
-                    unreachable.push(LOCAL_LOCATION.to_owned());
-                }
+                mark_local_unreachable(outcome);
                 continue;
             }
         }
-        let (files, walk_failed) = collect_artifact_sources(&dir, art);
-        if walk_failed && !unreachable.iter().any(|key| key == LOCAL_LOCATION) {
-            unreachable.push(LOCAL_LOCATION.to_owned());
+        let confirm_file = |path: &Path| matches!(probe(path), Probed::Found(FileKind::File));
+        let listing = collect_matching(
+            &dir,
+            &art.glob,
+            art.recursive,
+            art.may_be_compressed,
+            read_entries,
+            by_source.then_some(&confirm_file as &dyn Fn(&Path) -> bool),
+        );
+        if listing.incomplete {
+            mark_local_unreachable(outcome);
         }
+        let provider = match desc.source_type {
+            SourceType::ClaudeCode => "claude",
+            other => other.as_key(),
+        };
+        outcome
+            .unknown_sources
+            .extend(listing.unknown.iter().map(|path| {
+                encode_discovery_source_key(provider, LOCAL_LOCATION, &path.to_string_lossy())
+            }));
         log::debug!(
             target: tag::DISCOVER,
             "scanned subdir: provider={} subdir={} files={}",
             desc.name,
             art.subdir,
-            files.len()
+            listing.files.len()
         );
-        out.extend(files.into_iter().map(|path| SourceRef {
-            source_type: desc.source_type,
-            source_location: SourceLocation::Local,
-            source_mode: art.source_mode,
-            path,
-            project_root: None,
-            artifact_kind: artifact_kind(art),
-        }));
+        outcome
+            .sources
+            .extend(listing.files.into_iter().map(|path| SourceRef {
+                source_type: desc.source_type,
+                source_location: SourceLocation::Local,
+                source_mode: art.source_mode,
+                path,
+                project_root: None,
+                artifact_kind: artifact_kind(art),
+            }));
     }
 }
 
@@ -767,13 +853,22 @@ pub fn collect_artifact_files_reported(
     glob: &str,
     recursive: bool,
 ) -> (Vec<PathBuf>, bool) {
-    collect_matching(dir, glob, recursive, false)
+    let listing = collect_matching(
+        dir,
+        glob,
+        recursive,
+        false,
+        &|path| crate::probe::read_dir_entries(path, None),
+        None,
+    );
+    (listing.files, listing.incomplete)
 }
 
-/// 一族制品在本机的来源路径。声明了 `may_be_compressed` 的族，被就地压成 `<名>.zst` 的文件
-/// 按逻辑路径报（[`crate::compressed`]）；两种形态并存时只报一次。
-fn collect_artifact_sources(dir: &Path, art: &crate::catalog::Artifact) -> (Vec<PathBuf>, bool) {
-    collect_matching(dir, &art.glob, art.recursive, art.may_be_compressed)
+#[derive(Default)]
+struct ArtifactListing {
+    files: Vec<PathBuf>,
+    unknown: Vec<PathBuf>,
+    incomplete: bool,
 }
 
 fn collect_matching(
@@ -781,54 +876,66 @@ fn collect_matching(
     glob: &str,
     recursive: bool,
     fold_compressed: bool,
-) -> (Vec<PathBuf>, bool) {
-    let mut out = Vec::new();
-    let mut failed = false;
+    read_entries: &impl Fn(&Path) -> DirectoryEntries,
+    confirm_file: Option<&dyn Fn(&Path) -> bool>,
+) -> ArtifactListing {
+    let mut listing = ArtifactListing::default();
     let Some(suffix) = artifact_suffix(glob) else {
-        return (out, false);
+        return listing;
     };
     let compressed = format!("{suffix}{}", crate::compressed::SUFFIX);
     let mut suffixes = vec![suffix];
     if fold_compressed {
         suffixes.push(&compressed);
     }
-    collect_files_into(dir, recursive, &suffixes, &mut out, &mut failed);
-    if fold_compressed {
-        out = out
-            .into_iter()
-            .filter_map(|p| {
-                if !p.to_string_lossy().ends_with(&compressed) {
-                    return Some(p);
+    collect_files_into(
+        dir,
+        recursive,
+        &suffixes,
+        &mut listing,
+        read_entries,
+        confirm_file,
+    );
+
+    for (paths, failed_observation) in [(&mut listing.files, false), (&mut listing.unknown, true)] {
+        if fold_compressed {
+            paths.retain_mut(|path| {
+                if !path.to_string_lossy().ends_with(&compressed) {
+                    return true;
                 }
-                let logical = crate::compressed::logical_path(&p);
-                if logical.is_none() {
-                    // 文件名不是 UTF-8：认不出逻辑名，当原文读又是乱码。Codex 的名字恒为 ASCII。
-                    log::warn!(target: tag::DISCOVER, "skip compressed file with a non-UTF-8 name: {}", p.display());
+                if let Some(logical) = crate::compressed::logical_path(path) {
+                    *path = logical;
+                    return true;
                 }
-                logical
-            })
-            .collect();
-        out.sort();
-        out.dedup();
+                log::warn!(target: tag::DISCOVER, "skip compressed file with a non-UTF-8 name: {}", path.display());
+                listing.incomplete |= failed_observation;
+                false
+            });
+        }
+        // Exact names and the memory-directory rule apply to both observations.
+        if !glob.contains('*') {
+            paths.retain(|p| p.file_name().and_then(|s| s.to_str()) == Some(glob));
+        }
+        if glob == "**/memory/*.md" {
+            paths.retain(|p| {
+                p.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    == Some("memory")
+            });
+        }
+        paths.sort();
+        if fold_compressed {
+            paths.dedup();
+        }
     }
-    // 🔴 **不含通配符的 glob 就是个精确文件名。**
-    //
-    // 按后缀收集会把同目录下别的同后缀文件一起收走 —— 配置根下除了
-    // `CLAUDE.md` 还可能躺着别的 `.md`。这是条**通用规则**，不是为某一条
-    // 开的特例（下面那个 `**/memory/*.md` 才是特例，它得留着）。
-    if !glob.contains('*') {
-        out.retain(|p| p.file_name().and_then(|s| s.to_str()) == Some(glob));
+    // A failed ordinary-file observation cannot be used to select a packed sibling.
+    if !listing.unknown.is_empty() {
+        listing
+            .files
+            .retain(|path| listing.unknown.binary_search(path).is_err());
     }
-    if glob == "**/memory/*.md" {
-        out.retain(|p| {
-            p.parent()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-                == Some("memory")
-        });
-    }
-    out.sort();
-    (out, failed)
+    listing
 }
 
 /// 递归（或单层）收集目录下的 `*.jsonl`。骨架用 std 遍历，不引第三方 glob。
@@ -840,51 +947,62 @@ fn collect_files_into(
     dir: &Path,
     recursive: bool,
     suffixes: &[&str],
-    out: &mut Vec<PathBuf>,
-    failed: &mut bool,
+    listing: &mut ArtifactListing,
+    read_entries: &impl Fn(&Path) -> DirectoryEntries,
+    confirm_file: Option<&dyn Fn(&Path) -> bool>,
 ) {
-    // NotFound = 「这里确实没有」；其余（权限、IO、句柄耗尽）= 「没问成」——
-    // 判据现在由 `probe::read_dir_entries` 统一给，这里只做决定。
-    let entries = match crate::probe::read_dir_entries(dir, None) {
-        crate::probe::Probed::Found(e) => e,
-        crate::probe::Probed::Absent => return,
-        crate::probe::Probed::Unknown(e) => {
-            log::warn!(target: tag::DISCOVER, "read_dir failed: {e}");
-            *failed = true;
+    let entries = match read_entries(dir) {
+        Probed::Found(entries) => entries,
+        Probed::Absent => return,
+        Probed::Unknown(error) => {
+            log::warn!(target: tag::DISCOVER, "read_dir failed: {error}");
+            listing.incomplete = true;
             return;
         }
     };
     for entry in entries {
         let Ok(entry) = entry else {
             log::warn!(target: tag::DISCOVER, "dir entry failed under {}", dir.display());
-            *failed = true;
+            listing.incomplete = true;
             continue;
         };
-        // 类型判定由 `EntryFacts` 在边界内取好 —— 「不是目录」与「问不到它是什么」
-        // 仍然分得开，而 `DirEntry` 不再逃出边界（五轮评审 P2）。
-        let is_dir = match entry.kind {
-            crate::probe::Probed::Found(crate::probe::FileKind::Dir) => true,
-            crate::probe::Probed::Found(_) => false,
-            crate::probe::Probed::Absent => continue,
-            crate::probe::Probed::Unknown(e) => {
-                log::warn!(target: tag::DISCOVER, "file_type failed: {e}");
-                *failed = true;
-                continue;
-            }
-        };
         let path = entry.path;
-        if is_dir {
-            if recursive {
-                collect_files_into(&path, recursive, suffixes, out, failed);
+        let matches_suffix = || suffixes.iter().any(|s| path.to_string_lossy().ends_with(s));
+        match entry.kind {
+            Probed::Found(FileKind::Dir) => {
+                if recursive {
+                    collect_files_into(
+                        &path,
+                        recursive,
+                        suffixes,
+                        listing,
+                        read_entries,
+                        confirm_file,
+                    );
+                }
             }
-        } else if suffixes.iter().any(|s| path.to_string_lossy().ends_with(s)) {
-            out.push(path);
+            Probed::Found(_) if matches_suffix() => listing.files.push(path),
+            Probed::Unknown(error) => {
+                log::warn!(target: tag::DISCOVER, "file_type failed: {error}");
+                // In a recursive walk the suffix alone cannot rule out a subtree.
+                if confirm_file.is_some_and(|confirm| !recursive || confirm(&path)) {
+                    if matches_suffix() {
+                        listing.unknown.push(path);
+                    }
+                } else {
+                    listing.incomplete = true;
+                }
+            }
+            Probed::Found(_) | Probed::Absent => {}
         }
     }
 }
 
 #[cfg(all(test, windows, feature = "store"))]
 mod host_exit_test;
+
+#[cfg(test)]
+mod source_receipts_test;
 
 #[cfg(test)]
 // 测试要造 fixture（建目录、写文件、再核一遍），允许直接碰盘 —— 文件系统边界
@@ -1409,19 +1527,18 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
         }
-        let art = |may_be_compressed| crate::catalog::Artifact {
-            subdir: String::new(),
-            glob: "**/*.jsonl".to_string(),
-            source_mode: crate::rawevent::SourceMode::AppendLog,
-            status: crate::catalog::Status::Stable,
-            recursive: true,
-            kind: None,
-            may_be_compressed,
-        };
-        let names = |art| {
-            let (files, failed) = super::collect_artifact_sources(&base, &art);
-            assert!(!failed);
-            files
+        let names = |compressed| {
+            let listing = super::collect_matching(
+                &base,
+                "**/*.jsonl",
+                true,
+                compressed,
+                &|path| crate::probe::read_dir_entries(path, None),
+                None,
+            );
+            assert!(!listing.incomplete);
+            listing
+                .files
                 .into_iter()
                 .map(|p| {
                     p.strip_prefix(&base)
@@ -1432,7 +1549,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            names(art(true)),
+            names(true),
             [
                 "2026/04/rollout-a.jsonl",
                 "2026/04/rollout-b.jsonl",
@@ -1440,7 +1557,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(art(false)),
+            names(false),
             ["2026/04/rollout-a.jsonl", "2026/05/rollout-c.jsonl"]
         );
         std::fs::remove_dir_all(&base).unwrap();

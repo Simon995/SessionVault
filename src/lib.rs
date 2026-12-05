@@ -62,6 +62,7 @@ pub mod wsl;
 pub use catalog::{Artifact, Profile, ProviderDescriptor};
 pub use cursor::{Cursor, CursorKind, ScanResult, ScanStatus};
 pub use discover::{
+    decode_discovery_source_key, discover_transcripts_by_source, encode_discovery_source_key,
     DiscoveryOutcome, HostProbe, ProjectSnapshotOutcome, ProjectSnapshotRoot, SourceRef,
     UnreachableProject, LOCAL_LOCATION, UNREACHABLE_ALL_WSL,
 };
