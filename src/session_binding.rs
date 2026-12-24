@@ -277,6 +277,26 @@ pub struct SessionBindingRegistry {
     raw_json: Option<String>,
 }
 
+/// 范围统计只有库内元数据，不能把缺失的父会话证据当作根会话，也不能用旧读授权覆盖撤权。
+#[derive(Default, PartialEq, Eq)]
+enum AdmissionPurpose {
+    #[default]
+    Ingest,
+    RangeRead,
+}
+
+#[derive(Default)]
+struct BindingWalk {
+    visited: HashSet<String>,
+    purpose: AdmissionPurpose,
+}
+
+impl BindingWalk {
+    fn is_range_read(&self) -> bool {
+        self.purpose == AdmissionPurpose::RangeRead
+    }
+}
+
 /// 对一批事件的过滤结果（供 `scan` 与 `TotalStore::apply_projection` 共用）。
 #[derive(Debug, Clone)]
 pub struct FilteredEvents {
@@ -307,6 +327,11 @@ impl SessionBindingRegistry {
             || !self.temporary_roots.is_empty()
             || !self.pending_sources.is_empty()
             || !self.records.is_empty()
+    }
+
+    /// 整份注册表不可用时，查询即使没有候选会话也必须报告失败。
+    pub(crate) fn fault(&self) -> Option<&BindingUncertainty> {
+        self.fault.as_ref()
     }
 
     /// 获取可持久化到 `store_meta` 的规范 JSON 文本。
@@ -650,14 +675,34 @@ impl SessionBindingRegistry {
         session_id: Option<&str>,
         parent_session_id: Option<&str>,
     ) -> IngestAdmissionVerdict {
-        let mut visited = HashSet::new();
         self.evaluate_inner(
             source_type,
             source_location,
             Some(source_path),
             session_id,
             parent_session_id,
-            &mut visited,
+            &mut BindingWalk::default(),
+        )
+    }
+
+    /// Metadata-only read admission. Ingestion's `read_memory` orthogonality stays unchanged.
+    pub(crate) fn evaluate_range_read(
+        &self,
+        source_type: SourceType,
+        source_location: &SourceLocation,
+        source_path: &str,
+        session_id: &str,
+    ) -> IngestAdmissionVerdict {
+        self.evaluate_inner(
+            source_type,
+            source_location,
+            Some(source_path),
+            Some(session_id),
+            None,
+            &mut BindingWalk {
+                purpose: AdmissionPurpose::RangeRead,
+                ..Default::default()
+            },
         )
     }
 
@@ -668,7 +713,7 @@ impl SessionBindingRegistry {
         source_path: Option<&str>,
         session_id: Option<&str>,
         explicit_parent_session_id: Option<&str>,
-        visited: &mut HashSet<String>,
+        walk: &mut BindingWalk,
     ) -> IngestAdmissionVerdict {
         // 1. 注册表自身故障 ⇒ 全部 fail-closed。
         if let Some(fault) = &self.fault {
@@ -767,6 +812,10 @@ impl SessionBindingRegistry {
                     || other.owner != first.owner
                     || other.host != first.host
                     || other.session != first.session
+                    || (walk.is_range_read()
+                        && (other.read_memory != first.read_memory
+                            || other.native_source.parent_native_session_id
+                                != first.native_source.parent_native_session_id))
             });
             if has_conflict {
                 return IngestAdmissionVerdict::UnknownHold {
@@ -782,6 +831,17 @@ impl SessionBindingRegistry {
             }
         }
 
+        let matched_record = matched.first().copied();
+        // For metadata statistics, a confirmed direct exclusion is already sufficient. Do not
+        // turn it into an unknown-parent result; unreadable or conflicting rules still hold.
+        if walk.is_range_read() {
+            if let Some(rec) = matched_record.filter(|rec| {
+                rec.state == BindingRecordState::Bound && (rec.temporary || !rec.read_memory)
+            }) {
+                return Self::bound_record_verdict(rec);
+            }
+        }
+
         // 6. 收集父会话线索（显式 `parent_session_id`、绑定记录中的 `parent_native_session_id`、
         //    或 Claude `<parent_session_id>/subagents/agent-*.jsonl` 路径结构）。
         let derived_parent = explicit_parent_session_id
@@ -793,11 +853,36 @@ impl SessionBindingRegistry {
             })
             .or_else(|| source_path.and_then(extract_subagent_parent_session_id));
 
+        // A metadata reader cannot resolve disagreements between binding and path evidence.
+        if walk.is_range_read() {
+            if let (Some(bound), Some(path_parent)) = (
+                derived_parent.as_deref(),
+                source_path.and_then(extract_subagent_parent_session_id),
+            ) {
+                if native_id_key(source_type, bound) != native_id_key(source_type, &path_parent) {
+                    return IngestAdmissionVerdict::UnknownHold {
+                        reason: BindingUncertainty::ParentLineageUnknown {
+                            parent_session_id: bound.to_owned(),
+                            detail: "binding and path parent disagree".into(),
+                        },
+                    };
+                }
+            }
+        }
+        let has_parent = derived_parent.as_ref().is_some_and(|p| !p.is_empty());
         // 7. 递归检查父会话血缘（若父会话为 TemporaryExcluded 或 UnknownHold，子会话必须继承！）。
         if let Some(parent_sid) = derived_parent.filter(|p| !p.is_empty()) {
             let parent_key = native_id_key(source_type, &parent_sid);
+            if walk.is_range_read() && Some(&parent_key) == session_key.as_ref() {
+                return IngestAdmissionVerdict::UnknownHold {
+                    reason: BindingUncertainty::ParentLineageUnknown {
+                        parent_session_id: parent_sid,
+                        detail: "self-referential parent".into(),
+                    },
+                };
+            }
             if Some(&parent_key) != session_key.as_ref() {
-                if !visited.insert(parent_key.into_owned()) {
+                if !walk.visited.insert(parent_key.into_owned()) {
                     return IngestAdmissionVerdict::UnknownHold {
                         reason: BindingUncertainty::ParentLineageUnknown {
                             parent_session_id: parent_sid,
@@ -812,7 +897,7 @@ impl SessionBindingRegistry {
                     parent_path.as_deref(),
                     Some(&parent_sid),
                     None,
-                    visited,
+                    walk,
                 );
                 match parent_verdict {
                     IngestAdmissionVerdict::TemporaryExcluded { basis } => {
@@ -831,6 +916,10 @@ impl SessionBindingRegistry {
                             },
                         };
                     }
+                    denied @ IngestAdmissionVerdict::PersistentAllowed {
+                        read_memory: Some(false),
+                        ..
+                    } if walk.is_range_read() => return denied,
                     IngestAdmissionVerdict::PersistentAllowed { .. } => {}
                 }
             }
@@ -850,27 +939,66 @@ impl SessionBindingRegistry {
                 };
             }
             if rec.temporary {
-                return IngestAdmissionVerdict::TemporaryExcluded {
-                    basis: TemporaryExclusionBasis::ExplicitBinding {
-                        session_ref: rec.session.scoped_id(),
-                        read_memory: rec.read_memory,
-                    },
-                };
+                return Self::bound_record_verdict(rec);
             }
-            return IngestAdmissionVerdict::PersistentAllowed {
+        }
+
+        // Ingestion sees parser lineage; a metadata-only reader does not. A missing parent field is
+        // not proof of a root. If a restrictive rule could apply to an unseen parent in this source
+        // namespace, hold rather than count. A direct denial remains a denial.
+        if walk.is_range_read()
+            && !has_parent
+            && matched_record.is_none_or(|rec| rec.read_memory)
+            && (!self.temporary_roots.is_empty()
+                || self.pending_sources.iter().any(|p| {
+                    p.source_type.is_none_or(|t| t == source_type)
+                        && p.source_location
+                            .as_ref()
+                            .is_none_or(|l| l == source_location)
+                })
+                || self.records.iter().any(|rec| {
+                    rec.native_source.source_type == source_type
+                        && &rec.native_source.source_location == source_location
+                        && (rec.temporary
+                            || !rec.read_memory
+                            || rec.state == BindingRecordState::Pending)
+                }))
+        {
+            return IngestAdmissionVerdict::UnknownHold {
+                reason: BindingUncertainty::ParentLineageUnknown {
+                    parent_session_id: String::new(),
+                    detail: "metadata contains no complete parent lineage under restrictive rules"
+                        .into(),
+                },
+            };
+        }
+        // 9. 未命中任何临时根、未决项或绑定记录 ⇒ 既有普通持久会话，照常允许摄取。
+        match matched_record {
+            Some(rec) => Self::bound_record_verdict(rec),
+            None => IngestAdmissionVerdict::PersistentAllowed {
+                binding_matched: false,
+                read_memory: None,
+                verified_human_input: false,
+                assignment_id: None,
+            },
+        }
+    }
+
+    fn bound_record_verdict(rec: &SessionBindingRecord) -> IngestAdmissionVerdict {
+        if rec.temporary {
+            IngestAdmissionVerdict::TemporaryExcluded {
+                basis: TemporaryExclusionBasis::ExplicitBinding {
+                    session_ref: rec.session.scoped_id(),
+                    read_memory: rec.read_memory,
+                },
+            }
+        } else {
+            IngestAdmissionVerdict::PersistentAllowed {
                 binding_matched: true,
                 read_memory: Some(rec.read_memory),
                 verified_human_input: rec.verified_human_input,
                 assignment_id: rec.assignment.as_ref().map(BindingRef::scoped_id),
-            };
-        }
-
-        // 9. 未命中任何临时根、未决项或绑定记录 ⇒ 既有普通持久会话，照常允许摄取。
-        IngestAdmissionVerdict::PersistentAllowed {
-            binding_matched: false,
-            read_memory: None,
-            verified_human_input: false,
-            assignment_id: None,
+            }
         }
     }
 

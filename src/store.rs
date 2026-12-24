@@ -34,6 +34,9 @@ use crate::store_crypto::{
 };
 use crate::Profile;
 
+mod session_range;
+pub use session_range::{session_range_report, SessionRangeQuery, SessionRangeReport};
+
 /// [`TotalStore::import_master_key`] 的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyImport {
@@ -1609,6 +1612,19 @@ impl TotalStore {
 
     /// [`Self::open_read_only`] 的可测形态 —— 密钥由调用方给。
     pub fn open_read_only_with_key(path: &Path, key: StoreKey) -> StoreResult<Self> {
+        let conn = Self::read_only_connection(path)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            cipher: StoreCipher::new(key),
+            db_path: Some(path.to_path_buf()),
+            identity_seen: Mutex::new(HashSet::new()),
+        };
+        store.validate_cipher()?;
+        Ok(store)
+    }
+
+    /// 只读连接与 schema 检查的共用出口。正文校验与元数据钥匙校验在各自调用点完成。
+    fn read_only_connection(path: &Path) -> StoreResult<Connection> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1621,14 +1637,7 @@ impl TotalStore {
         if !missing.is_empty() {
             return Err(StoreError::SchemaBehind { missing });
         }
-        let store = Self {
-            conn: Mutex::new(conn),
-            cipher: StoreCipher::new(key),
-            db_path: Some(path.to_path_buf()),
-            identity_seen: Mutex::new(HashSet::new()),
-        };
-        store.validate_cipher()?;
-        Ok(store)
+        Ok(conn)
     }
 
     pub fn open_with_key(path: &Path, key: StoreKey) -> StoreResult<Self> {
@@ -1895,6 +1904,13 @@ impl TotalStore {
         &self,
         conn: &Connection,
     ) -> crate::session_binding::SessionBindingRegistry {
+        Self::session_bindings_from_conn(conn, self.db_path.as_deref())
+    }
+
+    fn session_bindings_from_conn(
+        conn: &Connection,
+        db_path: Option<&Path>,
+    ) -> crate::session_binding::SessionBindingRegistry {
         let meta_json: Option<String> = match conn
             .query_row(
                 "SELECT v FROM store_meta WHERE k = 'session_bindings_json'",
@@ -1916,10 +1932,8 @@ impl TotalStore {
             .as_deref()
             .map(crate::session_binding::SessionBindingRegistry::from_json_str)
             .unwrap_or_else(crate::session_binding::SessionBindingRegistry::empty);
-        let from_ctx = crate::session_binding::SessionBindingRegistry::load_for_context(
-            None,
-            self.db_path.as_deref(),
-        );
+        let from_ctx =
+            crate::session_binding::SessionBindingRegistry::load_for_context(None, db_path);
         from_meta.merged_with(&from_ctx)
     }
 
