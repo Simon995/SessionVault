@@ -137,6 +137,25 @@ enum Command {
         #[command(flatten)]
         stores: AllStoresArgs,
     },
+    /// 指定规范项目、半开时间窗的匿名会话元数据统计（仅单库，不读正文）。
+    #[cfg(feature = "store")]
+    SessionRange {
+        /// 匿名代号=canonical_id，可重复；两个字段均不得重复。
+        #[arg(long = "project", required = true, value_name = "LABEL=ID")]
+        projects: Vec<String>,
+        /// UTC 毫秒，含起点。
+        #[arg(long, allow_negative_numbers = true)]
+        start_ms: i64,
+        /// UTC 毫秒，不含终点。
+        #[arg(long, allow_negative_numbers = true)]
+        end_ms: i64,
+        /// 统计活跃日所用的固定 UTC 偏移（分钟），默认 UTC。
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        day_offset_minutes: i32,
+        /// 明确指定已有总库；不隐式打开默认库或副本。
+        #[arg(long)]
+        store: PathBuf,
+    },
     /// 按会话身份读它们的**当前投影全部事件**。
     ///
     /// 与 `pull --limit N` 的差别不是效率是正确性：消费者先用 `sessions-recent` 选出
@@ -518,6 +537,10 @@ impl From<ProfileArg> for Profile {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Out<'a> {
+    #[cfg(feature = "store")]
+    SessionRange {
+        report: &'a session_vault::store::SessionRangeReport,
+    },
     DshPreflight {
         projects: &'a [session_vault::dsh_provider::DshProjectPreflight],
     },
@@ -1165,6 +1188,14 @@ fn main() {
             store,
             stores,
         } => run_sessions_recent(limit, since_ms, store, stores),
+        #[cfg(feature = "store")]
+        Command::SessionRange {
+            projects,
+            start_ms,
+            end_ms,
+            day_offset_minutes,
+            store,
+        } => run_session_range(projects, start_ms, end_ms, day_offset_minutes, store),
         #[cfg(feature = "store")]
         Command::SessionsRead {
             sessions,
@@ -4307,6 +4338,58 @@ mod tests {
                 .unwrap(),
             (0, 0)
         );
+    }
+}
+
+/// `session-range`：只输出显式范围内的匿名汇总。
+#[cfg(feature = "store")]
+fn run_session_range(
+    projects: Vec<String>,
+    start_ms: i64,
+    end_ms: i64,
+    day_offset_minutes: i32,
+    store: PathBuf,
+) -> i32 {
+    let Some(projects) = projects
+        .iter()
+        .map(|s| {
+            s.split_once('=')
+                .map(|(label, id)| (label.to_owned(), id.to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        eprintln!("session-range requires LABEL=ID for each project");
+        return 1;
+    };
+    let query = match session_vault::store::SessionRangeQuery::new(
+        projects,
+        start_ms,
+        end_ms,
+        day_offset_minutes,
+    ) {
+        Ok(query) => query,
+        Err(reason) => {
+            eprintln!("session-range: {reason}");
+            return 1;
+        }
+    };
+    let mounts = session_vault::host_drive_mounts();
+    match session_vault::store::session_range_report(&store, &query, &mounts) {
+        Ok(report) => match serde_json::to_string(&Out::SessionRange { report: &report }) {
+            Ok(line) => {
+                println!("{line}");
+                0
+            }
+            Err(_) => {
+                eprintln!("session-range failed to serialize scoped metadata");
+                1
+            }
+        },
+        // The command receipt is independent of logging filters and contains no store details.
+        Err(_) => {
+            eprintln!("session-range failed to read complete scoped metadata");
+            1
+        }
     }
 }
 

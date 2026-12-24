@@ -46,6 +46,21 @@ cargo test --features store,acceptance-fixtures --test cli_union_it --test cli_r
 
 上述 2026-11-10 测量阶段未替换已安装 CLI、未访问真库。该修复随后已随 `v2026.11.11.1`（`b9339c3`）正式发布，本机独立 CLI 已升级；是否满足消费方生产时限仍由其按实际库与调用链复测，不能用本表的 SQL 时间替代。当前发布与任务状态只维护在 [backlog.md](backlog.md)。
 
+## 规范项目与事件时间窗
+
+`session-range` 是 `store` 功能下的独立、单库只读入口。必须显式提供已有库、一个或多个 `--project <代号>=<canonical_id>`、`--start-ms` 和 `--end-ms`。起点含、终点不含，单位是 UTC 毫秒。活跃日按 UTC 划分；可用 `--day-offset-minutes` 指定固定偏移，例如 `480`，不应用夏令时。
+
+成功在 stdout 输出一行 `kind: session_range`，`report.schema_version` 为 `1`；不接受 `--limit`、不分页，成功报告 `truncated: false`。项目按输入顺序输出，只回显调用方给的代号，来源按已知来源类型分组，存储中未知类型统一为 `unknown`。不输出规范 ID、路径、会话标识、具体时间或正文。失败以非零退出码和脱敏 stderr 回执报告，不受诊断日志过滤影响，也不输出部分统计。代号应由调用方选为非识别性标记。
+
+- **范围**：只从已登记的根解析规范身份，复用 `registry_key` 的逻辑别名规则。没有登记身份为 `unresolved`；身份冲突、无法归并的挂载拼写，或不早于最近身份的否定／不确定探测，均使相关项目成为 `ambiguous`，不输出其数量。确认 checkout 已搬走或消失不等于否定旧身份。无法换算的挂载拼写也可能对应本库里一个盘符根或删除记录，所以不猜盘符，相关盘符项目同样搁置。事件行只能用当前投影且未被墓碑排除的可见行作为挂载证据。注册表、身份探测和项目根墓碑仍是独立证据。`resolved` 下 `sources: {}` 才是成功限定范围但没有活动或未知候选。
+- **会话**：按总库的 `(来源类型, 位置, 路径, 原生会话标识)` 分组。候选必须有目标根的窗口内事件或时间缺失的事件。先用当前可见投影和墓碑筛选，再看候选会话的**全部可见事件**。混有范围外项目、无归属或无法确认归属的会话不进入合格计数，只在有候选锚点的项目下记 `excluded_project_sessions`。纯范围外会话不进入任何计数。已擦除行不进入分母，也不以删除计数暴露其存在。
+- **计数**：`active_sessions` 是有窗口内事件的合格会话，`window_events` 只计这些会话的窗口内事件，`active_days` 是这些事件覆盖的不同日期数量。`fully_contained_sessions` 要求所有可见事件时间均已知且都在窗口内；窗口内有事件且另有已知窗口外事件计入 `cross_boundary_sessions`。`unknown_time_sessions` 可和活跃或跨界重叠，也包括只有时间未知事件的合格候选，不能由此推断它们在窗口内。跨项目排除数不可跨项目相加；同一会话可能在多个请求项目都有锚点。
+- **准入**：源类型／位置不可读、混合项目、绑定三者按此顺序分配互斥的排除原因。临时会话或明确禁止读取的会话（含已知祖先）记 `excluded_binding_sessions`；无冲突、已确认的直接排除不会被未知的祖先证据覆盖。读权限或父链冲突、未决绑定，以及未直接排除但存在可能覆盖父会话的限制且无法确认父链时，记 `unknown_binding_sessions`。这些会话都不进入合格计数；旧授权不能覆盖当前限制。该判据只用于新查询，不改摄取行为。
+- **失败**：未知墓碑作用域、请求范围内不符合整数或 NULL 约定的时间、无法读取的绑定文件均拒绝整份报告。结束 SQLite 快照后，复核库内和外部绑定，并用同一连接的 `data_version` 拒绝可观察到的并发提交（含撤权、擦除）。这是结束校验时点的快照，不锁定其后提交，也不能证明两个读点之间被改回的外部文件从未变化。
+- **读路径**：查询与身份注册、当前头及库内墓碑使用同一 SQLite 只读事务，不建库、不迁移，无 schema 或依赖变更。沿用本地密钥来源；已有数据钥匙用现有封装验证首把钥匙，不读取 `event_json` 或解密事件。独立副本可能滞后；首版不合读副本，也不替代既有 `sessions-recent` 的全项目最近活动列表。
+
+合成端到端回归可用 `cargo test --locked --features store --test cli_session_range_it`，不使用真实来源或总库。
+
 ## 历史项目根枚举
 
 `TotalStore::distinct_project_roots()` 枚举所有保留事件里的非空文本根候选，不只看当前投影。读事务先经保留名 `main.sqlite_schema` 钉住读快照（以 `PinnedReadSnapshot` 类型保证选路与枚举看到同一份 schema），再用纯安全的 `PRAGMA main.table_info('raw_events')` 确认 `project_root` 为 `TEXT` 亲和列，并用 `EXPLAIN QUERY PLAN` 核实锚点与递归子查询均按 `USING COVERING INDEX idx_raw_events_project (project_root>? AND project_root<?)` 做范围下探（零 `unsafe`，不依赖 `sqlite_stat1`）。
