@@ -1,13 +1,15 @@
 //! Anonymous, single-store range statistics. The query never selects or decrypts an event body.
 
 use super::{
-    data_key_aad, Connection, CryptoError, DataKeyGroup, IdentityVerdict, KeySource, StoreCipher,
-    StoreError, StoreResult, TombstoneScope, TotalStore, CURRENT_ROWS,
+    data_key_aad, event_type_key, Connection, CryptoError, DataKeyGroup, IdentityVerdict,
+    KeySource, StoreCipher, StoreError, StoreResult, TombstoneScope, TotalStore, CURRENT_ROWS,
 };
 use crate::attribution::registry_key;
 use crate::pathnorm::{is_windows_drive_mount, is_windows_drive_path, DriveMounts};
-use crate::rawevent::{SourceLocation, SourceType};
-use crate::session_binding::{IngestAdmissionVerdict, SessionBindingRegistry};
+use crate::rawevent::{EventType, SourceLocation, SourceType};
+use crate::session_binding::{
+    extract_subagent_parent_session_id, IngestAdmissionVerdict, SessionBindingRegistry,
+};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
@@ -93,7 +95,33 @@ enum Scope {
 struct ProjectReport {
     project: String,
     scope: Scope,
-    sources: BTreeMap<&'static str, Counts>,
+    sources: BTreeMap<&'static str, BTreeMap<Unit, Counts>>,
+}
+
+/// What one transcript file holds. Claude writes each subagent to its own file under the parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Unit {
+    Session,
+    Subagent,
+}
+
+/// Exactly one reason per candidate, in precedence order.
+#[derive(Debug, Default, Serialize)]
+struct Excluded {
+    unknown_source: u64,
+    mixed_project: u64,
+    unresolved_project: u64,
+    binding: u64,
+    unknown_binding: u64,
+}
+
+/// Candidates with no in-window event for this project, only events without a time. They are not
+/// evidence of activity in the window, so none of them is added to the counts beside this one.
+#[derive(Debug, Default, Serialize)]
+struct UntimedOnly {
+    sessions: u64,
+    excluded: Excluded,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -104,12 +132,59 @@ struct Counts {
     fully_contained_sessions: u64,
     cross_boundary_sessions: u64,
     unknown_time_sessions: u64,
-    excluded_project_sessions: u64,
-    excluded_binding_sessions: u64,
-    unknown_binding_sessions: u64,
-    unknown_source_sessions: u64,
+    missing_project_sessions: u64,
+    excluded: Excluded,
+    untimed_only: UntimedOnly,
     #[serde(skip)]
     days: BTreeSet<i64>,
+}
+
+/// What a stored `project_root` proves about its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowProject {
+    Requested(usize),
+    /// A registered root whose conclusive identity is some other project.
+    Other,
+    /// A path without a conclusive identity: unregistered, conflicting or unmapped.
+    Unresolved,
+    /// No path at all. This is absence of evidence, never evidence of another project.
+    Missing,
+}
+
+impl RowProject {
+    const OTHER: i64 = -1;
+    const UNRESOLVED: i64 = -2;
+
+    /// Encoding of the `range_project` SQL function; candidates are exactly the values `>= 0`.
+    fn classify(root: Option<&str>, roots: &HashMap<String, Self>, mounts: &DriveMounts) -> Self {
+        match root.filter(|p| !p.trim().is_empty()) {
+            None => Self::Missing,
+            Some(p) => roots
+                .get(&registry_key(p, mounts))
+                .copied()
+                .unwrap_or(Self::Unresolved),
+        }
+    }
+
+    fn to_sql(self) -> Option<i64> {
+        match self {
+            Self::Requested(i) => Some(i as i64),
+            Self::Other => Some(Self::OTHER),
+            Self::Unresolved => Some(Self::UNRESOLVED),
+            Self::Missing => None,
+        }
+    }
+
+    fn from_sql(value: Option<i64>) -> StoreResult<Self> {
+        Ok(match value {
+            None => Self::Missing,
+            Some(Self::OTHER) => Self::Other,
+            Some(Self::UNRESOLVED) => Self::Unresolved,
+            Some(i) => {
+                Self::Requested(usize::try_from(i).map_err(|_| rusqlite::Error::InvalidQuery)?)
+            }
+        })
+    }
 }
 
 // Resolve only registered roots, including the shared path-equivalence rule. Unlike the ordinary
@@ -119,7 +194,7 @@ fn resolve_projects(
     query: &SessionRangeQuery,
     mounts: &DriveMounts,
     erased_roots: &HashSet<String>,
-) -> StoreResult<(HashMap<String, usize>, Vec<ProjectReport>)> {
+) -> StoreResult<(HashMap<String, RowProject>, Vec<ProjectReport>)> {
     // Install the erasure predicate once, before any event-derived scope evidence is read.
     let mount_keys = mounts.clone();
     let erased = erased_roots.clone();
@@ -225,11 +300,14 @@ fn resolve_projects(
             && !is_windows_drive_mount(&key)
             && !(unmapped && is_windows_drive_path(&key))
         {
-            if let Some(&i) = ids.iter().next().and_then(|id| allowed.get(id.as_str())) {
-                roots.insert(key, i);
+            let requested = ids.iter().next().and_then(|id| allowed.get(id.as_str()));
+            if let Some(&i) = requested {
+                roots.insert(key, RowProject::Requested(i));
                 if !matches!(projects[i].scope, Scope::Ambiguous) {
                     projects[i].scope = Scope::Resolved;
                 }
+            } else {
+                roots.insert(key, RowProject::Other);
             }
         } else {
             for id in ids {
@@ -239,7 +317,13 @@ fn resolve_projects(
             }
         }
     }
-    roots.retain(|_, i| matches!(projects[*i].scope, Scope::Resolved));
+    // An ambiguous project reports no counts, but its proven roots still are another project.
+    for root in roots.values_mut() {
+        if matches!(root, RowProject::Requested(i) if !matches!(projects[*i].scope, Scope::Resolved))
+        {
+            *root = RowProject::Other;
+        }
+    }
     Ok((roots, projects))
 }
 
@@ -263,8 +347,11 @@ struct SessionKey {
 #[derive(Default)]
 struct Facts {
     projects: BTreeSet<usize>,
-    anchors: BTreeSet<usize>,
-    unknown_project: bool,
+    window_anchors: BTreeSet<usize>,
+    untimed_anchors: BTreeSet<usize>,
+    other_project: bool,
+    unresolved_project: bool,
+    missing_project: bool,
     unknown_time: bool,
     outside: bool,
     window_events: u64,
@@ -272,23 +359,73 @@ struct Facts {
 }
 
 impl Facts {
-    fn observe(&mut self, project: Option<usize>, time: Option<i64>, query: &SessionRangeQuery) {
-        if let Some(i) = project {
-            self.projects.insert(i);
-            if time.is_none_or(|ms| query.contains(ms)) {
-                self.anchors.insert(i);
+    fn observe(&mut self, project: RowProject, time: Option<i64>, query: &SessionRangeQuery) {
+        let in_window = time.map(|ms| query.contains(ms));
+        match project {
+            RowProject::Requested(i) => {
+                self.projects.insert(i);
+                match in_window {
+                    Some(true) => drop(self.window_anchors.insert(i)),
+                    None => drop(self.untimed_anchors.insert(i)),
+                    Some(false) => {}
+                }
             }
-        } else {
-            self.unknown_project = true;
+            RowProject::Other => self.other_project = true,
+            RowProject::Unresolved => self.unresolved_project = true,
+            RowProject::Missing => {
+                // Not attributable, so never counted as project activity. A known time outside the
+                // window still proves that the session itself extends beyond it.
+                self.missing_project = true;
+                self.outside |= in_window == Some(false);
+                return;
+            }
         }
-        match time {
-            Some(ms) if query.contains(ms) => {
+        match (time, in_window) {
+            (Some(ms), Some(true)) => {
                 self.window_events += 1;
                 self.days.insert(query.day(ms));
             }
-            Some(_) => self.outside = true,
-            None => self.unknown_time = true,
+            (Some(_), _) => self.outside = true,
+            (None, _) => self.unknown_time = true,
         }
+    }
+
+    fn exclude(
+        &self,
+        key: &SessionKey,
+        source: Option<SourceType>,
+        bindings: &SessionBindingRegistry,
+        antigravity: &SessionBindingRegistry,
+        into: &mut Excluded,
+    ) -> bool {
+        let (Some(source), Some(location)) = (source, SourceLocation::from_key(&key.location))
+        else {
+            into.unknown_source += 1;
+            return true;
+        };
+        if self.other_project || self.projects.len() != 1 {
+            into.mixed_project += 1;
+            return true;
+        }
+        if self.unresolved_project {
+            into.unresolved_project += 1;
+            return true;
+        }
+        let rules = if source == SourceType::AntigravityCli {
+            antigravity
+        } else {
+            bindings
+        };
+        match rules.evaluate_range_read(source, &location, &key.path, &key.session) {
+            IngestAdmissionVerdict::UnknownHold { .. } => into.unknown_binding += 1,
+            IngestAdmissionVerdict::TemporaryExcluded { .. }
+            | IngestAdmissionVerdict::PersistentAllowed {
+                read_memory: Some(false),
+                ..
+            } => into.binding += 1,
+            IngestAdmissionVerdict::PersistentAllowed { .. } => return false,
+        }
+        true
     }
 
     fn accumulate(
@@ -304,49 +441,35 @@ impl Facts {
         ))
         .ok();
         let label = source.map_or("unknown", SourceType::as_key);
-        let location = SourceLocation::from_key(&key.location);
+        let unit = if extract_subagent_parent_session_id(&key.path).is_some() {
+            Unit::Subagent
+        } else {
+            Unit::Session
+        };
         // A candidate anchored to two requested projects is excluded under each anchor; exclusions
         // are deliberately not additive across projects. Non-anchored sessions never contribute.
-        for i in self.anchors {
-            let counts = projects[i].sources.entry(label).or_default();
-            let (Some(source), Some(location)) = (source, location.as_ref()) else {
-                counts.unknown_source_sessions += 1;
-                continue;
-            };
-            // Exactly one exclusion reason: malformed source > mixed project > binding.
-            if self.unknown_project || self.projects.len() != 1 {
-                counts.excluded_project_sessions += 1;
-                continue;
-            }
-            let rules = if source == SourceType::AntigravityCli {
-                antigravity
-            } else {
-                bindings
-            };
-            match rules.evaluate_range_read(source, location, &key.path, &key.session) {
-                IngestAdmissionVerdict::UnknownHold { .. } => {
-                    counts.unknown_binding_sessions += 1;
-                    continue;
+        for &i in self.window_anchors.union(&self.untimed_anchors) {
+            let counts = projects[i]
+                .sources
+                .entry(label)
+                .or_default()
+                .entry(unit)
+                .or_default();
+            if !self.window_anchors.contains(&i) {
+                let untimed = &mut counts.untimed_only;
+                if !self.exclude(key, source, bindings, antigravity, &mut untimed.excluded) {
+                    untimed.sessions += 1;
                 }
-                IngestAdmissionVerdict::TemporaryExcluded { .. }
-                | IngestAdmissionVerdict::PersistentAllowed {
-                    read_memory: Some(false),
-                    ..
-                } => {
-                    counts.excluded_binding_sessions += 1;
-                    continue;
-                }
-                IngestAdmissionVerdict::PersistentAllowed { .. } => {}
+                continue;
             }
-            if self.unknown_time {
-                counts.unknown_time_sessions += 1;
-            }
-            if self.window_events == 0 {
+            if self.exclude(key, source, bindings, antigravity, &mut counts.excluded) {
                 continue;
             }
             counts.active_sessions += 1;
             counts.window_events += self.window_events;
             counts.days.extend(&self.days);
+            counts.unknown_time_sessions += u64::from(self.unknown_time);
+            counts.missing_project_sessions += u64::from(self.missing_project);
             if self.outside {
                 counts.cross_boundary_sessions += 1;
             } else if !self.unknown_time {
@@ -447,25 +570,27 @@ pub fn session_range_report(
     let mount_keys = mounts.clone();
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     tx.create_scalar_function("range_project", 1, flags, move |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .and_then(|p| roots.get(&registry_key(&p, &mount_keys)).copied())
-            .map(|i| i as i64))
+        let root = ctx.get::<Option<String>>(0)?;
+        Ok(RowProject::classify(root.as_deref(), &roots, &mount_keys).to_sql())
     })?;
 
     // Select only identities anchored by an allowed root and an in-window/time-unknown row. Then
     // inspect their entire current visible session for classification; a LIMIT is never applied.
+    // Configuration snapshots are files with a project root, not sessions, and never take part.
+    let snapshot = event_type_key(EventType::ConfigSnapshot);
     let sql = format!(
         r#"WITH candidates AS MATERIALIZED (
         SELECT DISTINCT r.source_type, r.source_location, r.source_path, r.source_session_id
         {CURRENT_ROWS} {VISIBLE}
+        AND r.event_type <> '{snapshot}'
         AND ((r.occurred_at_unix_ms >= ?1 AND r.occurred_at_unix_ms < ?2)
              OR typeof(r.occurred_at_unix_ms) <> 'integer')
-        AND range_project(r.project_root) IS NOT NULL
+        AND range_project(r.project_root) >= 0
     )
     SELECT r.source_type, r.source_location, r.source_path, r.source_session_id,
            range_project(r.project_root), r.occurred_at_unix_ms
     {CURRENT_ROWS} {VISIBLE}
+    AND r.event_type <> '{snapshot}'
     AND (r.source_type, r.source_location, r.source_path, r.source_session_id) IN
         (SELECT * FROM candidates)
     ORDER BY r.source_type, r.source_location, r.source_path, r.source_session_id"#
@@ -489,7 +614,7 @@ pub fn session_range_report(
                 facts.accumulate(&previous, &bindings, &antigravity, &mut projects);
             }
             let (_, facts) = current.get_or_insert_with(|| (key, Facts::default()));
-            let project = row.get::<_, Option<i64>>(4)?.map(|i| i as usize);
+            let project = RowProject::from_sql(row.get(4)?)?;
             facts.observe(project, row.get(5)?, query);
         }
         if let Some((key, facts)) = current {
@@ -509,13 +634,13 @@ pub fn session_range_report(
     }
     verify_data_version(&conn, version)?;
     for project in &mut projects {
-        for counts in project.sources.values_mut() {
+        for counts in project.sources.values_mut().flat_map(BTreeMap::values_mut) {
             counts.active_days = counts.days.len();
             counts.days.clear();
         }
     }
     Ok(SessionRangeReport {
-        schema_version: 1,
+        schema_version: 2,
         truncated: false,
         drive_mounts_available: !mounts.is_empty(),
         day_offset_minutes: query.day_offset_minutes,
@@ -590,7 +715,7 @@ mod tests {
         assert!(keys.is_empty() && matches!(projects[0].scope, Scope::Ambiguous));
         let (keys, projects) = resolve_projects(&conn, &query, &mounts, &erase(&mounts)).unwrap();
         assert!(matches!(projects[0].scope, Scope::Resolved));
-        assert_eq!(keys.get("c:/demo"), Some(&0));
+        assert_eq!(keys.get("c:/demo"), Some(&RowProject::Requested(0)));
         assert!(
             erase(&mounts).contains("c:/demo"),
             "the proven alias filters the same root"
