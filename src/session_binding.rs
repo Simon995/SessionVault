@@ -844,8 +844,21 @@ impl SessionBindingRegistry {
 
         // 6. 收集父会话线索（显式 `parent_session_id`、绑定记录中的 `parent_native_session_id`、
         //    或 Claude `<parent_session_id>/subagents/agent-*.jsonl` 路径结构）。
+        //
+        // Claude records the *parent's* ID inside each subagent file. For a metadata reader such a
+        // file is a child of the session it names, not its own parent: judge the parent transcript.
+        let parent_owned_file = walk.is_range_read()
+            && source_path
+                .and_then(extract_subagent_parent_session_id)
+                .is_some_and(|p| Some(native_id_key(source_type, &p)) == session_key);
         let derived_parent = explicit_parent_session_id
             .map(str::to_string)
+            .or_else(|| {
+                // A record matched by ID describes the parent, so its own parent is one level up.
+                parent_owned_file
+                    .then(|| source_path.and_then(extract_subagent_parent_session_id))
+                    .flatten()
+            })
             .or_else(|| {
                 matched
                     .first()
@@ -873,7 +886,10 @@ impl SessionBindingRegistry {
         // 7. 递归检查父会话血缘（若父会话为 TemporaryExcluded 或 UnknownHold，子会话必须继承！）。
         if let Some(parent_sid) = derived_parent.filter(|p| !p.is_empty()) {
             let parent_key = native_id_key(source_type, &parent_sid);
-            if walk.is_range_read() && Some(&parent_key) == session_key.as_ref() {
+            if walk.is_range_read()
+                && !parent_owned_file
+                && Some(&parent_key) == session_key.as_ref()
+            {
                 return IngestAdmissionVerdict::UnknownHold {
                     reason: BindingUncertainty::ParentLineageUnknown {
                         parent_session_id: parent_sid,
@@ -881,7 +897,7 @@ impl SessionBindingRegistry {
                     },
                 };
             }
-            if Some(&parent_key) != session_key.as_ref() {
+            if parent_owned_file || Some(&parent_key) != session_key.as_ref() {
                 if !walk.visited.insert(parent_key.into_owned()) {
                     return IngestAdmissionVerdict::UnknownHold {
                         reason: BindingUncertainty::ParentLineageUnknown {
@@ -891,6 +907,15 @@ impl SessionBindingRegistry {
                     };
                 }
                 let parent_path = source_path.and_then(derive_subagent_parent_path);
+                if parent_owned_file && parent_path.is_none() {
+                    // Path rules for the parent cannot be checked without its transcript path.
+                    return IngestAdmissionVerdict::UnknownHold {
+                        reason: BindingUncertainty::ParentLineageUnknown {
+                            parent_session_id: parent_sid,
+                            detail: "parent transcript path is not derivable".into(),
+                        },
+                    };
+                }
                 let parent_verdict = self.evaluate_inner(
                     source_type,
                     source_location,

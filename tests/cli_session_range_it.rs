@@ -107,22 +107,28 @@ impl Fixture {
     }
 
     fn cli_with_log(&self, args: &[&str], logging: &str) -> Output {
-        #[cfg(windows)]
-        let exe = self.dir.join("svault.exe");
-        #[cfg(not(windows))]
-        let exe = PathBuf::from(env!("CARGO_BIN_EXE_svault"));
-        Command::new(exe)
-            .current_dir(&self.dir)
-            .env("SVAULT_LOG", logging)
-            .env("SVAULT_KEY_FILE", self.dir.join("store.key"))
-            .env("SVAULT_SESSION_BINDINGS", self.dir.join("bindings.json"))
-            .env_remove("SVAULT_ACCEPTANCE_KEY")
-            .env_remove("SVAULT_ANTIGRAVITY_SESSION_BINDINGS")
+        self.command(logging)
             .args(args)
             .arg("--store")
             .arg(&self.db)
             .output()
             .unwrap()
+    }
+
+    fn command(&self, logging: &str) -> Command {
+        #[cfg(windows)]
+        let exe = self.dir.join("svault.exe");
+        #[cfg(not(windows))]
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_svault"));
+        let mut command = Command::new(exe);
+        command
+            .current_dir(&self.dir)
+            .env("SVAULT_LOG", logging)
+            .env("SVAULT_KEY_FILE", self.dir.join("store.key"))
+            .env("SVAULT_SESSION_BINDINGS", self.dir.join("bindings.json"))
+            .env_remove("SVAULT_ACCEPTANCE_KEY")
+            .env_remove("SVAULT_ANTIGRAVITY_SESSION_BINDINGS");
+        command
     }
 
     fn range(&self, args: &[&str]) -> Output {
@@ -152,6 +158,16 @@ fn events(
     values: &[(Option<&str>, Option<i64>)],
 ) {
     let path = format!("C:/fixture/sources/{session}.jsonl");
+    events_at(conn, &path, session, projection, values);
+}
+
+fn events_at(
+    conn: &Connection,
+    path: &str,
+    session: &str,
+    projection: i64,
+    values: &[(Option<&str>, Option<i64>)],
+) {
     for (seq, (root, at)) in values.iter().enumerate() {
         conn.execute(r#"INSERT INTO raw_events
           (ingested_at, schema_version, source_type, source_location, source_path, source_session_id,
@@ -170,7 +186,7 @@ fn report(out: &Output) -> Value {
     );
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["kind"], "session_range");
-    assert_eq!(json["report"]["schema_version"], 1);
+    assert_eq!(json["report"]["schema_version"], 2);
     assert_eq!(json["report"]["truncated"], false);
     json["report"].clone()
 }
@@ -223,7 +239,7 @@ fn range_scopes_before_aggregation_and_preserves_the_legacy_recent_query() {
         )
         .unwrap();
     }
-    events(&c, "untimed", 0, &[(Some(A), None)]);
+    events(&c, "no-known-time", 0, &[(Some(A), None)]);
     events(&c, "partial", 0, &[(Some(A), Some(17)), (Some(A), None)]);
     events(&c, "mixed", 0, &[(Some(A), Some(13)), (Some(C), Some(21))]);
     events(
@@ -301,23 +317,32 @@ fn range_scopes_before_aggregation_and_preserves_the_legacy_recent_query() {
     assert_eq!(r["projects"][0]["scope"], "resolved");
     assert_eq!(
         r["projects"][0]["sources"]["claude_code"],
-        json!({
-            "active_sessions": 4, "window_events": 5, "active_days": 1,
-            "fully_contained_sessions": 2, "cross_boundary_sessions": 1, "unknown_time_sessions": 2,
-            "excluded_project_sessions": 2, "excluded_binding_sessions": 0,
-            "unknown_binding_sessions": 0, "unknown_source_sessions": 0
-        })
+        json!({"session": {
+            "active_sessions": 5, "window_events": 6, "active_days": 1,
+            "fully_contained_sessions": 3, "cross_boundary_sessions": 1, "unknown_time_sessions": 1,
+            "missing_project_sessions": 1,
+            "excluded": {"unknown_source": 0, "mixed_project": 1, "unresolved_project": 0,
+                         "binding": 0, "unknown_binding": 0},
+            "untimed_only": {"sessions": 1, "excluded": {"unknown_source": 0, "mixed_project": 0,
+                "unresolved_project": 0, "binding": 0, "unknown_binding": 0}}
+        }})
     );
     assert_eq!(
-        r["projects"][1]["sources"]["claude_code"]["fully_contained_sessions"],
+        r["projects"][1]["sources"]["claude_code"]["session"]["fully_contained_sessions"],
         1
     );
-    assert_eq!(r["projects"][1]["sources"]["codex"]["window_events"], 1);
     assert_eq!(
-        r["projects"][1]["sources"]["unknown"]["unknown_source_sessions"],
+        r["projects"][1]["sources"]["codex"]["session"]["window_events"],
         1
     );
-    assert_eq!(r["projects"][1]["sources"]["unknown"]["window_events"], 0);
+    assert_eq!(
+        r["projects"][1]["sources"]["unknown"]["session"]["excluded"]["unknown_source"],
+        1
+    );
+    assert_eq!(
+        r["projects"][1]["sources"]["unknown"]["session"]["window_events"],
+        0
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     for private in [
         "not-a-known-provider",
@@ -327,7 +352,7 @@ fn range_scopes_before_aggregation_and_preserves_the_legacy_recent_query() {
         "C:/fixture",
         "not-readable-body",
         "other-late",
-        "untimed",
+        "no-known-time",
     ] {
         assert!(
             !stdout.contains(private),
@@ -407,7 +432,8 @@ fn range_counts_unique_days_in_the_requested_fixed_offset() {
         "0",
     ];
     let count = |args: &[&str]| {
-        report(&f.cli(args))["projects"][0]["sources"]["claude_code"]["active_days"].clone()
+        report(&f.cli(args))["projects"][0]["sources"]["claude_code"]["session"]["active_days"]
+            .clone()
     };
     assert_eq!(count(&args), 1);
     assert_eq!(
@@ -425,7 +451,8 @@ fn range_honors_binding_changes_without_reingesting_any_events() {
         events(&c, sid, 0, &[(Some(A), Some(10))]);
     }
     let args = ["--project", "P=git:example.com/alpha"];
-    let counts = |out: Output| report(&out)["projects"][0]["sources"]["claude_code"].clone();
+    let counts =
+        |out: Output| report(&out)["projects"][0]["sources"]["claude_code"]["session"].clone();
     assert_eq!(counts(f.range(&args))["active_sessions"], 3);
     let binding = json!({"schemaVersion":1, "bindings":[{
         "owner":{"namespace":"fixture.user","id":"u"},
@@ -438,8 +465,8 @@ fn range_honors_binding_changes_without_reingesting_any_events() {
     let after = counts(f.range(&args));
     // The unrelated unbound row does not prove it is not a child of a restricted session.
     assert_eq!(after["active_sessions"], 0);
-    assert_eq!(after["excluded_binding_sessions"], 1);
-    assert_eq!(after["unknown_binding_sessions"], 2);
+    assert_eq!(after["excluded"]["binding"], 1);
+    assert_eq!(after["excluded"]["unknown_binding"], 2);
     std::fs::write(f.dir.join("bindings.json"), "not json").unwrap();
     failed(&f.range(&args));
 }
@@ -484,7 +511,10 @@ fn only_visible_rows_can_make_mount_scope_ambiguous() {
     let project = || report(&f.range(ALPHA))["projects"][0].clone();
     let visible_only = project();
     assert_eq!(visible_only["scope"], "resolved");
-    assert_eq!(visible_only["sources"]["claude_code"]["active_sessions"], 1);
+    assert_eq!(
+        visible_only["sources"]["claude_code"]["session"]["active_sessions"],
+        1
+    );
 
     events(&c, "visible-unmapped", 0, &[(unmapped, Some(12))]);
     assert_eq!(project()["scope"], "ambiguous");
@@ -503,7 +533,8 @@ fn direct_exclusion_is_not_overwritten_by_unknown_ancestry() {
     let c = f.seed();
     register(&c, A, ID_A);
     events(&c, "child", 0, &[(Some(A), Some(12))]);
-    let counts = || report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"].clone();
+    let counts =
+        || report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"].clone();
     let sidecar = f.dir.join("bindings.json");
     let parent = bound("parent", true, false, None);
     for (read, temporary) in [(false, false), (true, true), (true, false)] {
@@ -518,8 +549,8 @@ fn direct_exclusion_is_not_overwritten_by_unknown_ancestry() {
         let result = counts();
         let excluded = !read || temporary;
         assert_eq!(result["active_sessions"], u64::from(!excluded));
-        assert_eq!(result["excluded_binding_sessions"], u64::from(excluded));
-        assert_eq!(result["unknown_binding_sessions"], 0);
+        assert_eq!(result["excluded"]["binding"], u64::from(excluded));
+        assert_eq!(result["excluded"]["unknown_binding"], 0);
     }
     std::fs::write(
         &sidecar,
@@ -532,8 +563,8 @@ fn direct_exclusion_is_not_overwritten_by_unknown_ancestry() {
     .unwrap();
     let conflict = counts();
     assert_eq!(conflict["active_sessions"], 0);
-    assert_eq!(conflict["excluded_binding_sessions"], 0);
-    assert_eq!(conflict["unknown_binding_sessions"], 1);
+    assert_eq!(conflict["excluded"]["binding"], 0);
+    assert_eq!(conflict["excluded"]["unknown_binding"], 1);
 }
 
 #[test]
@@ -562,7 +593,7 @@ fn range_failure_receipt_survives_disabled_diagnostics() {
     for filter in ["off", "sv-cli=off"] {
         let control = f.cli_with_log(&good, filter);
         assert_eq!(
-            report(&control)["projects"][0]["sources"]["claude_code"]["active_sessions"],
+            report(&control)["projects"][0]["sources"]["claude_code"]["session"]["active_sessions"],
             1
         );
         assert!(control.stderr.is_empty());
@@ -610,7 +641,8 @@ fn range_does_not_use_old_grants_or_invent_parent_lineage() {
         0,
         &[(Some(A), Some(12)), (Some(B), Some(21))],
     );
-    let counts = || report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"].clone();
+    let counts =
+        || report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"].clone();
     let allow = bound("changed", true, false, None);
     c.execute(
         "INSERT OR REPLACE INTO store_meta VALUES ('session_bindings_json', ?1)",
@@ -638,15 +670,15 @@ fn range_does_not_use_old_grants_or_invent_parent_lineage() {
     let after = counts();
     assert_eq!(after["active_sessions"], 0);
     assert_eq!(
-        after["unknown_binding_sessions"], 2,
+        after["excluded"]["unknown_binding"], 2,
         "contradictory grant and absent parent evidence"
     );
     assert_eq!(
-        after["excluded_binding_sessions"], 1,
+        after["excluded"]["binding"], 1,
         "confirmed temporary ancestor"
     );
     assert_eq!(
-        after["excluded_project_sessions"], 1,
+        after["excluded"]["mixed_project"], 1,
         "mixed project takes precedence over binding"
     );
     std::fs::write(
@@ -679,7 +711,7 @@ fn range_holds_codex_when_ancestor_policy_exists_but_lineage_is_not_in_metadata(
         record
     };
     let counts = || report(&f.range(ALPHA))["projects"][0]["sources"].clone();
-    assert_eq!(counts()["codex"]["active_sessions"], 2);
+    assert_eq!(counts()["codex"]["session"]["active_sessions"], 2);
     let sidecar = f.dir.join("bindings.json");
     std::fs::write(
         &sidecar,
@@ -690,11 +722,11 @@ fn range_holds_codex_when_ancestor_policy_exists_but_lineage_is_not_in_metadata(
     )
     .unwrap();
     let after = counts();
-    assert_eq!(after["codex"]["unknown_binding_sessions"], 1);
-    assert_eq!(after["codex"]["excluded_binding_sessions"], 1);
-    assert_eq!(after["codex"]["active_sessions"], 0);
+    assert_eq!(after["codex"]["session"]["excluded"]["unknown_binding"], 1);
+    assert_eq!(after["codex"]["session"]["excluded"]["binding"], 1);
+    assert_eq!(after["codex"]["session"]["active_sessions"], 0);
     assert_eq!(
-        after["claude_code"]["active_sessions"], 1,
+        after["claude_code"]["session"]["active_sessions"], 1,
         "an unrelated provider is not held"
     );
     std::fs::write(
@@ -705,7 +737,7 @@ fn range_holds_codex_when_ancestor_policy_exists_but_lineage_is_not_in_metadata(
         ]),
     )
     .unwrap();
-    assert_eq!(counts()["codex"]["active_sessions"], 2);
+    assert_eq!(counts()["codex"]["session"]["active_sessions"], 2);
 }
 
 #[test]
@@ -715,7 +747,10 @@ fn range_requires_current_identity_evidence_and_proven_mount_aliases() {
     register(&c, A, ID_A);
     events(&c, "inside", 0, &[(Some(A), Some(12))]);
     let project = || report(&f.range(ALPHA))["projects"][0].clone();
-    assert_eq!(project()["sources"]["claude_code"]["active_sessions"], 1);
+    assert_eq!(
+        project()["sources"]["claude_code"]["session"]["active_sessions"],
+        1
+    );
     let observe = |outcome: &str, at: i64| {
         c.execute(
             "INSERT OR REPLACE INTO project_identity_probe VALUES (?1,?2,NULL,?3)",
@@ -737,7 +772,10 @@ fn range_requires_current_identity_evidence_and_proven_mount_aliases() {
     );
     assert_eq!(project()["sources"], json!({}));
     observe("checkout_missing", 2);
-    assert_eq!(project()["sources"]["claude_code"]["active_sessions"], 1);
+    assert_eq!(
+        project()["sources"]["claude_code"]["session"]["active_sessions"],
+        1
+    );
     let alias = "wsl:fixture:/mnt/c/fixture/alpha";
     register(&c, alias, ID_B);
     assert_eq!(project()["scope"], "ambiguous");
@@ -775,7 +813,8 @@ fn range_fails_on_unknown_erasure_and_invalid_scoped_time() {
     events(&c, "out-of-scope", 0, &[(Some(B), Some(12))]);
     c.execute("UPDATE raw_events SET occurred_at_unix_ms='invalid' WHERE source_session_id='out-of-scope'", []).unwrap();
     assert_eq!(
-        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["active_sessions"],
+        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"]
+            ["active_sessions"],
         1
     );
     c.execute(
@@ -787,7 +826,8 @@ fn range_fails_on_unknown_erasure_and_invalid_scoped_time() {
     c.execute("DELETE FROM tombstones WHERE scope='new_scope'", [])
         .unwrap();
     assert_eq!(
-        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["active_sessions"],
+        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"]
+            ["active_sessions"],
         1
     );
     for value in [
@@ -807,7 +847,274 @@ fn range_fails_on_unknown_erasure_and_invalid_scoped_time() {
         [],
     )
     .unwrap();
-    let unknown = &report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"];
+    let unknown = &report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"];
     assert_eq!(unknown["active_sessions"], 0);
-    assert_eq!(unknown["unknown_time_sessions"], 1);
+    assert_eq!(unknown["unknown_time_sessions"], 0);
+    assert_eq!(unknown["untimed_only"]["sessions"], 1);
+}
+
+/// Rows as the real parsers and `scan-all` store them, rather than rows inserted by hand.
+#[test]
+fn range_counts_sessions_from_scanned_claude_and_codex_logs() {
+    const AT: &str = "1970-01-01T00:00:00.012Z";
+    let f = Fixture::new();
+    let c = f.seed();
+    let root = if cfg!(windows) { A } else { "/fixture/alpha" };
+    register(&c, root, ID_A);
+    let write = |path: PathBuf, rows: &[Value]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    };
+    let chat = |sid: &str, cwd: &str| {
+        vec![
+            json!({"type":"user","sessionId":sid,"cwd":cwd,"timestamp":AT,
+                "message":{"role":"user","content":"synthetic"}}),
+            json!({"type":"assistant","sessionId":sid,"cwd":cwd,"timestamp":AT,
+                "message":{"role":"assistant","content":[{"type":"text","text":"synthetic"}]}}),
+        ]
+    };
+    // Claude request records carry a message and a session ID, but neither `cwd` nor a time.
+    let blob = |sid: &str| {
+        json!({"type":"api-request-blob","hash":"h","sessionId":sid,
+            "message":{"role":"system","content":"synthetic"}})
+    };
+    let claude = f.dir.join("claude/projects/p");
+    write(claude.join("plain.jsonl"), &chat("plain", root));
+    write(
+        claude.join("nested.jsonl"),
+        &chat("nested", &format!("{root}/sub")),
+    );
+    for (file, sid) in [("blob", "blob"), ("blob/subagents/agent-a1", "blob")] {
+        let mut rows = chat(sid, root);
+        rows.push(blob(sid));
+        write(claude.join(format!("{file}.jsonl")), &rows);
+    }
+    write(
+        f.dir
+            .join("codex/sessions/1970/01/01/rollout-1970-01-01T00-00-00-x.jsonl"),
+        &[
+            json!({"type":"session_meta","timestamp":AT,"payload":{"id":"x","cwd":root}}),
+            json!({"type":"response_item","timestamp":AT,"payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":"synthetic"}]}}),
+        ],
+    );
+    let state = f.dir.join("state.json");
+    let scan = f
+        .command("error")
+        .env("CLAUDE_CONFIG_DIR", f.dir.join("claude"))
+        .env("CODEX_HOME", f.dir.join("codex"))
+        .env("SVAULT_ANTIGRAVITY_CLI_DIR", f.dir.join("no-antigravity"))
+        .env("SVAULT_JSONL_DIR", f.dir.join("no-jsonl"))
+        .env_remove("SVAULT_DSH_SESSIONS_DIR")
+        .env_remove("SVAULT_DSH_HOME")
+        .args(["scan-all", "--only", "claude-code", "--only", "codex"])
+        .args(["--write-store", "--state", state.to_str().unwrap()])
+        .arg("--store")
+        .arg(&f.db)
+        .output()
+        .unwrap();
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let blobs: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM raw_events WHERE project_root IS NULL AND occurred_at_unix_ms IS NULL AND source_type='claude_code'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(blobs, 2, "the fixture must contain the observed row shape");
+
+    let project = report(&f.range(ALPHA))["projects"][0].clone();
+    assert_eq!(project["scope"], "resolved");
+    let sessions = &project["sources"]["claude_code"]["session"];
+    assert_eq!(sessions["active_sessions"], 3, "{sessions}");
+    assert_eq!(sessions["window_events"], 6);
+    assert_eq!(sessions["fully_contained_sessions"], 3);
+    assert_eq!(sessions["missing_project_sessions"], 1);
+    assert_eq!(sessions["excluded"], no_exclusions());
+    let subagents = &project["sources"]["claude_code"]["subagent"];
+    assert_eq!(subagents["active_sessions"], 1, "{subagents}");
+    assert_eq!(subagents["window_events"], 2);
+    assert_eq!(subagents["excluded"], no_exclusions());
+    let codex = &project["sources"]["codex"]["session"];
+    assert_eq!(codex["active_sessions"], 1, "{codex}");
+}
+
+fn no_exclusions() -> Value {
+    json!({"unknown_source":0, "mixed_project":0, "unresolved_project":0, "binding":0, "unknown_binding":0})
+}
+
+#[test]
+fn range_separates_missing_unresolved_and_other_project_evidence() {
+    // One in-window row of P plus exactly one extra row.
+    let base = (Some(A), Some(12));
+    let run = |rows: &[(Option<&str>, Option<i64>)]| {
+        let f = Fixture::new();
+        let c = f.seed();
+        register(&c, A, ID_A);
+        register(&c, B, ID_B);
+        c.execute(
+            "INSERT INTO project_root_registry VALUES ('C:/fixture/no-identity','C:/fixture/no-identity','git',1,1)",
+            [],
+        )
+        .unwrap();
+        events(&c, "one", 0, rows);
+        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"]["session"].clone()
+    };
+    for (missing, time, contained) in [
+        (None, Some(13), 1),
+        (None, None, 1),
+        (Some("  "), None, 1),
+        (None, Some(25), 0),
+    ] {
+        let r = run(&[base, (missing, time)]);
+        assert_eq!(r["active_sessions"], 1, "{r}");
+        assert_eq!(r["window_events"], 1, "an unattributed row is not activity");
+        assert_eq!(r["missing_project_sessions"], 1);
+        assert_eq!(r["unknown_time_sessions"], 0);
+        assert_eq!(r["fully_contained_sessions"], contained);
+        assert_eq!(r["cross_boundary_sessions"], 1 - contained);
+        assert_eq!(r["excluded"], no_exclusions());
+    }
+    for (path, reason) in [
+        ("C:/fixture/alpha/sub", "unresolved_project"),
+        ("C:/fixture/elsewhere", "unresolved_project"),
+        ("C:/fixture/no-identity", "unresolved_project"),
+        (B, "mixed_project"),
+    ] {
+        for time in [Some(13), Some(25), None] {
+            let r = run(&[base, (Some(path), time), (None, None)]);
+            assert_eq!(r["active_sessions"], 0, "{path}: {r}");
+            let mut expected = no_exclusions();
+            expected[reason] = json!(1);
+            assert_eq!(r["excluded"], expected, "{path}");
+        }
+    }
+    let r = run(&[
+        base,
+        (Some("C:/fixture/elsewhere"), Some(13)),
+        (Some(B), Some(13)),
+    ]);
+    assert_eq!(r["excluded"]["mixed_project"], 1, "one reason per session");
+    assert_eq!(r["excluded"]["unresolved_project"], 0);
+
+    let r = run(&[base, (Some(A), None)]);
+    assert_eq!(r["active_sessions"], 1);
+    assert_eq!(r["unknown_time_sessions"], 1);
+
+    // Known activity is all outside; only an untimed row makes this a candidate.
+    let r = run(&[(Some(A), Some(25)), (Some(A), None), (None, None)]);
+    assert_eq!(r["active_sessions"], 0);
+    assert_eq!(r["excluded"], no_exclusions());
+    assert_eq!(r["untimed_only"]["sessions"], 1);
+    let r = run(&[(Some(A), None), (Some(B), Some(12))]);
+    assert_eq!(
+        r["excluded"],
+        no_exclusions(),
+        "no in-window evidence for P"
+    );
+    assert_eq!(r["untimed_only"]["sessions"], 0);
+    assert_eq!(r["untimed_only"]["excluded"]["mixed_project"], 1);
+}
+
+#[test]
+fn range_ignores_configuration_snapshots() {
+    let f = Fixture::new();
+    let c = f.seed();
+    register(&c, A, ID_A);
+    events(&c, "snapshot", 0, &[(Some(A), None), (Some(A), Some(12))]);
+    let sources = || report(&f.range(ALPHA))["projects"][0]["sources"].clone();
+    assert_eq!(sources()["claude_code"]["session"]["active_sessions"], 1);
+    c.execute(
+        "UPDATE raw_events SET event_type='config_snapshot' WHERE source_session_id='snapshot'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(sources(), json!({}));
+}
+
+/// Claude stores the parent's ID in each `<parent>/subagents/*.jsonl` file.
+#[test]
+fn range_judges_subagent_files_by_their_parent_session() {
+    let f = Fixture::new();
+    let c = f.seed();
+    register(&c, A, ID_A);
+    let path = "C:/fixture/sources/parent/subagents/agent-a1.jsonl";
+    events(&c, "parent", 0, &[(Some(A), Some(12))]);
+    events_at(&c, path, "parent", 0, &[(Some(A), Some(13))]);
+    let sidecar = f.dir.join("bindings.json");
+    let counts = |policy: String| {
+        std::fs::write(&sidecar, policy).unwrap();
+        report(&f.range(ALPHA))["projects"][0]["sources"]["claude_code"].clone()
+    };
+    let check = |policy: String, active: u64, reason: Option<&str>| {
+        let r = counts(policy);
+        for unit in ["session", "subagent"] {
+            let mut expected = no_exclusions();
+            if let Some(reason) = reason {
+                expected[reason] = json!(1);
+            }
+            assert_eq!(r[unit]["active_sessions"], active, "{unit}: {r}");
+            assert_eq!(r[unit]["excluded"], expected, "{unit}");
+        }
+    };
+    let grandparent = |read, temporary| bound("grandparent", read, temporary, None);
+    let linked = || bound("parent", true, false, Some("grandparent"));
+    check(policy(&[]), 1, None);
+    check(policy(&[bound("parent", true, false, None)]), 1, None);
+    check(policy(&[linked(), grandparent(true, false)]), 1, None);
+    check(
+        policy(&[bound("parent", false, false, None)]),
+        0,
+        Some("binding"),
+    );
+    check(
+        policy(&[bound("parent", true, true, None)]),
+        0,
+        Some("binding"),
+    );
+    check(
+        policy(&[linked(), grandparent(true, true)]),
+        0,
+        Some("binding"),
+    );
+    check(
+        policy(&[linked(), grandparent(false, false)]),
+        0,
+        Some("binding"),
+    );
+    // A restrictive rule elsewhere may cover an ancestor nobody recorded.
+    check(
+        policy(&[bound("other", false, false, None)]),
+        0,
+        Some("unknown_binding"),
+    );
+    // A real self-reference or cycle in the bindings is still unknown.
+    check(
+        policy(&[bound("parent", true, false, Some("parent"))]),
+        0,
+        Some("unknown_binding"),
+    );
+    check(
+        policy(&[linked(), bound("grandparent", true, false, Some("parent"))]),
+        0,
+        Some("unknown_binding"),
+    );
+    // A rule that names only the parent transcript reaches its subagents.
+    check(
+        json!({"schemaVersion":1,"bindings":[],"pendingSources":[{"backend":"claude-cli",
+            "sourceLocation":"local","sourcePath":"C:/fixture/sources/parent.jsonl"}]})
+        .to_string(),
+        0,
+        Some("unknown_binding"),
+    );
+    // A rule for the subagent file alone does not touch the parent.
+    let mut own = bound("agent-a1", false, false, None);
+    own["nativeSource"]["sourcePath"] = json!(path);
+    let r = counts(policy(&[own, bound("parent", true, false, None)]));
+    assert_eq!(r["subagent"]["active_sessions"], 0, "{r}");
 }
