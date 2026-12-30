@@ -6,7 +6,6 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -15,6 +14,7 @@ import {
   withRetry,
 } from "../tests/fixtures/dsh-v4/scenarios.mjs";
 import { loadDshInstallation } from "./dsh-installed.mjs";
+import { dshV4UsageEntries } from "./dsh-v4-usage-entries.mjs";
 const FIXTURE = new URL(
   "../tests/fixtures/dsh-v4/complete-turn.json",
   import.meta.url,
@@ -116,15 +116,10 @@ async function main() {
   const session = await load("@deepseek-ai/dsh-session");
   const llm = await load("@deepseek-ai/dsh-llm/assistant-stream");
   const llmEntry = await load("@deepseek-ai/dsh-llm");
-  const meterDir = dirname(req.resolve("@deepseek-ai/dsh-token-meter"));
-  const meter = await import(
-    pathToFileURL(join(meterDir, "types/turn-usage.js")).href
-  );
-  const projection = (
-    await import(
-      pathToFileURL(join(meterDir, "types/usage-projection.js")).href
-    )
-  ).tokenUsageProjectionDefinition;
+  const entries = dshV4UsageEntries(req.resolve("@deepseek-ai/dsh-token-meter"));
+  const meter = await import(pathToFileURL(entries.meter).href);
+  const projection = (await import(pathToFileURL(entries.projection).href))
+    .tokenUsageProjectionDefinition;
   const artifact = JSON.parse(readFileSync(FIXTURE, "utf8"));
   const assistant = artifact.events.find(
     (event) => event.type === "assistant/message",
