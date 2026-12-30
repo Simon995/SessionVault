@@ -35,10 +35,16 @@ node scripts/verify-dsh-rc2-qualification.mjs --offline-preflight \
 
 `offline_inputs_bound`（退出 `0`）保存同轮 `archive_only` 和 `layout_verified` 回执，并将 `workspaceRoot` 和 `effectiveLock` 绑定到经过 Git blob 验证的 `<bundle>/source` 及其中的 `Cargo.lock`。`blocked`（退出 `1`）给出失败阶段。进入子验证器后，`status.json` 及相应 stdout、stderr、原生命令退出记录留在独占 `target/` 目录。只认当轮子进程以 `0` 退出且回执字段与材料一致的结果。离线参数和旧资格驱动的 `--dsh-package`、`--source-repo`、`--candidate-file`、`--only` 互斥。两种终态均为 `build: not_run`、`matrix: not_run`。
 
-布局验证器为 `cargo-locate-project` 和 `cargo-metadata` 分别保存 `<stage>.started.json`。文件在尝试启动前写入，包含命令、参数和绝对截止时刻。独立监督进程直接启动并观察 Cargo，沿用资格驱动的绝对截止。上级提前退出或 IPC 断开时，监督进程可以在原截止之前清理。到期后资格驱动关闭 IPC，限时等待布局进程保存回执，必要时强制收尾。监督进程在 Windows 用 `taskkill /T /F`，在 Linux 用进程组发送 `SIGKILL`。
+布局验证器为 `cargo-locate-project` 和 `cargo-metadata` 分别保存 `<stage>.started.json`。文件在尝试启动前写入，包含命令、参数和绝对截止时刻。独立监督进程直接启动并观察 Cargo，沿用资格驱动的绝对截止。上级提前退出或 IPC 断开时，监督进程可以在原截止之前清理。到期后资格驱动关闭 IPC，限时等待布局进程保存回执，必要时强制收尾。直接超时且直接子进程尚未退出时，Windows 沿用 `taskkill /T /F`，POSIX 向进程组发送 `SIGKILL`。直接子进程已退出但退出观察达到或越过截止时，Windows 通过 `Win32_Process` 筛选存活后代（任何同 PID 存活均截断，递归不选早于父创建的节点），在判断 `HasExited` 前先通过 `Process.Handle` 显式锁定原生句柄直至 `Dispose`，核对精确微秒创建时间并在父链身份逐层确认后再终止（父未确认的递归候选跳过并记为未确认），POSIX 在 Linux 经 `/proc/<pid>/stat`（含 `pgrp`/`session` 与 `starttime` 核验）、其余 POSIX 经 `ps` 清理存活后代并避开已复用的根 PID。
 
-阶段最终回执 `<stage>.json` 与 stdout/stderr 同目录。`exit_observed` 表示监督进程收到了实际命令的原生退出事件，`exit_observed_at` 记录观察时刻（Unix 时间戳，毫秒），`rc` 与 `signal` 保留原生值。观察时刻达到或越过截止，即使先收到退出事件且 `rc=0`，该命令仍以 `ETIMEDOUT` 拒绝通过。截止前的 IPC 失联用 `EPARENTLOST` 表示。`cleanup_confirmed` 为真时，监督进程已确认终止进程树的操作成功并观察到直接子进程退出。
+阶段最终回执 `<stage>.json` 与 stdout/stderr 同目录。`exit_observed` 表示监督进程收到了实际命令的原生退出事件，`exit_observed_at` 记录观察时刻（Unix 时间戳，毫秒），`rc` 与 `signal` 保留原生值。观察时刻达到或越过截止，即使先收到退出事件且 `rc=0`，该命令仍以 `ETIMEDOUT` 拒绝通过，并按同一平台隔离规则收尾可能仍存活的后代进程，再按实际收尾结果写入 `cleanup_confirmed`。截止前的 IPC 失联用 `EPARENTLOST` 表示。`cleanup_confirmed` 为真时，监督进程已确认原进程树无残留存活后代并观察到直接子进程退出。
 
-只有启动记录时，退出状态仍未知。若布局进程能继续汇报，则以 `COMMAND_OUTCOME_UNKNOWN` 拒绝通过。若外层已强制终止，按同一目录的阶段证据判断，外层的 `rc` 只属于布局验证器。合成回归覆盖截止前、截止时及截止后观察，以及上级退出、IPC 断开和最终回执缺失。失联用例先验证空临时文件尚未触发就绪，再用同目录改名发布完整 PID，核 PID 存活后才触发失联，最后核该 PID 已退出。
+只有启动记录时，退出状态仍未知。若布局进程能继续汇报，则以 `COMMAND_OUTCOME_UNKNOWN` 拒绝通过。若外层已强制终止，按同一目录的阶段证据判断，外层的 `rc` 只属于布局验证器。合成回归覆盖截止前、截止时及截止后观察（含存活后代与无关兄弟进程对照）、Windows/POSIX PID 复用筛选边界，以及上级退出、IPC 断开和最终回执缺失。失联用例先验证空临时文件尚未触发就绪，再用同目录改名发布完整 PID，核 PID 存活后才触发失联，最后核该 PID 已退出。
 
-输入目录必须在预检期间保持稳定，回执记录本轮观察。实际目标机 ABI、sysroot、动态依赖和 SDK 执行留给独立真矩阵。合成回归入口为 `node --test scripts/dsh-offline-closure.test.mjs scripts/dsh-offline-cargo-layout.test.mjs scripts/dsh-installed.test.mjs`，其中绑定对照通过 `rustup which` 取本机工具路径。真实材料与其运行窗口见[待做清单](backlog.md#执行顺序)。
+输入目录必须在预检期间保持稳定，回执记录本轮观察。实际目标机 ABI、sysroot、动态依赖和 SDK 执行留给独立真矩阵。合成回归入口为 `node --test scripts/dsh-offline-closure.test.mjs scripts/dsh-offline-cargo-layout.test.mjs scripts/dsh-installed.test.mjs`：
+
+- 若仓库祖先目录存在 `.cargo/config` 或 `.cargo/config.toml`，`scripts/dsh-offline-closure.test.mjs` 支持通过 `SVAULT_DSH_OFFLINE_TEST_ROOT` 指定已预检无上级 Cargo 配置且非链接的隔离根目录运行正常夹具；生产布局门与负例仍保留对上级 Cargo 配置的拒绝。
+- 绑定对照支持通过 `SVAULT_DSH_OFFLINE_CARGO` 与 `SVAULT_DSH_OFFLINE_RUSTC` 成对显式指定本机可执行文件；未指定时默认调用 `rustup which`（显式设 `RUSTUP_AUTO_INSTALL=0` 并带超时），无 `rustup` 时回退在 `PATH` 查找实际可执行文件。
+- 历史提交 `6247494` 的归档核验已收口到专属用例内；浅克隆仅明确跳过该用例（设置 `SVAULT_DSH_OFFLINE_REQUIRE_CANDIDATE=1` 时浅克隆也拒绝跳过），正式离线材料门 `check-dsh-offline-closure.mjs` 始终要求候选提交对象存在于本地 Git 对象库。
+
+真实材料与其运行窗口见[待做清单](backlog.md#执行顺序)。

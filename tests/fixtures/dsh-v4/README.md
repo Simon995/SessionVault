@@ -6,7 +6,7 @@
 - `scenarios.mjs`：从共享 artifact 在内存中派生完整失败重试（14 事件、用量 37）、继承前缀与新增 turn（child 共 17 事件，父用量 20、新增用量 5）及再继承。该模块只是夹具生成器，按共享样本的事件关系构造，不是通用 DSH 日志改写器。
 - `usage-cases.json`：13 个用量向量，含精确 / 推导 total、未知 cache 与已知零、缺失 / 非法 / 溢出；`expected:null` 表示原生严格 reducer 返回 `undefined`，没有承诺已实现本仓诊断分类器。
 - `persistence-peer.mjs`：并发 / 捕获核验脚本 fork 的独立进程，只接受本次 `target` 运行目录内的合成文件操作和原生 persistence 句柄调用。通过 IPC 回执安排窗口，不是 Host 或正式来源服务。
-- `io-harness.mjs`：共享独立进程生命周期、有界等待及公开 I/O 屏障；`fileReadWindow` 包装真实句柄读取，`ioWindow` 包装公开 fs 调用。每个窗口都断言实际命中并在 finally 恢复方法，不注入 reader 内部状态。
+- `io-harness.mjs`：共享独立进程生命周期、有界等待、分平台进程树收尾（含退出观察达到或越过截止时的存活后代收尾与防误杀复用 PID 核验）及公开 I/O 屏障；`fileReadWindow` 包装真实句柄读取，`ioWindow` 包装公开 fs 调用。每个窗口都断言实际命中并在 finally 恢复方法，不注入 reader 内部状态。
 
 运行 [verify-dsh-v4.mjs](../../../scripts/verify-dsh-v4.mjs) 执行 20 组检查。物理 JSONL header 由原生 codec 生成，逻辑 header 不含 `type:"session"`；strict / recoverable codec、原生 restore、detached Session、stream 装配与严格用量 reducer 分层校验。完整重试已替换之前只给 reducer 部分字段的单元样本。
 

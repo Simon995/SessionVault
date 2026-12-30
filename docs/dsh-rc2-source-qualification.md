@@ -133,6 +133,6 @@ node --test scripts/dsh-offline-closure.test.mjs scripts/dsh-offline-cargo-layou
 
 缺件、不能确认材料或比对不符时返回 `status: blocked` 和首个失败阶段，退出码为 `1`。静态检查成功时返回 `status: archive_only`、`cargo.verifiedArchives` 和 `cargo.offlineBuildReady: false`，退出码为 `0`。两种结果均返回 `matrix: not_run`。工具身份来自钉定清单，不从二进制自报版本推断；目标机 ABI、Rust 动态库和 sysroot、Cargo 离线构建和 SDK 传递依赖仍待独立验证。
 
-[Cargo 本地布局预检](dsh-cargo-offline-layout.md)用相同的锁与 `.crate` 验证本地索引能否解析，返回 `layout_verified`。[资格驱动的离线预检](dsh-cargo-offline-layout.md#资格驱动的离线预检)再把两项检查绑定到同一份期望清单及实际材料，保留各自的原生退出证据。另用 `6247494` 的源码和锁核验缺归档时会阻塞，测试只用合成依赖和独占 Cargo 缓存。
+[Cargo 本地布局预检](dsh-cargo-offline-layout.md)用相同的锁与 `.crate` 验证本地索引能否解析，返回 `layout_verified`。[资格驱动的离线预检](dsh-cargo-offline-layout.md#资格驱动的离线预检)再把两项检查绑定到同一份期望清单及实际材料，保留各自的原生退出证据。历史 `6247494` 源码和锁的缺归档核验仅在专属回归用例内按需归档，浅克隆下明确跳过该项，正式门仍要求候选提交对象存在于本地 Git 对象库；正常夹具另支持隔离根与显式本机 Cargo/Rust 工具路径，测试只用合成依赖和独占 Cargo 缓存。
 
 旧归档缺候选 manifest 原件、三套完整 SDK 安装树、旧 SDK 的独立期望摘要，以及离线工具链和依赖材料。表中的 rc.2 核心包摘要只覆盖原实验安装的部分字节，不能填作完整安装树摘要。历史复验使用 `a1435f5` 与对应旧锁；新候选复验使用 `6247494` 或另行固定的候选提交及其锁。Linux 完整矩阵与两套旧 SDK 的当前候选完整矩阵仍待运行。

@@ -2,13 +2,400 @@
 import assert from "node:assert/strict";
 import { fork, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
-import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const DEADLINE_MS = 15_000;
 const COMMAND_DEADLINE_ENV = "SVAULT_COMMAND_DEADLINE";
+const WINDOWS_CLOCK_SLOP_MS = 250;
+const CLEANUP_POLL_MS = 20;
+const DOTNET_EPOCH_TICKS = 621355968000000000n;
+const realDateNow = Date.now;
 const commandError = (code) => Object.assign(new Error(code), { code });
+const msToDotNetTicks = (ms) => String(BigInt(Math.trunc(ms)) * 10_000n + DOTNET_EPOCH_TICKS);
+
+export function parseLinuxProcStat(raw) {
+  const open = raw.indexOf("(");
+  const close = raw.lastIndexOf(")");
+  if (open <= 0 || close <= open) return null;
+  const pid = Number(raw.slice(0, open).trim());
+  const fields = raw.slice(close + 1).trim().split(/\s+/);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || fields.length < 20) return null;
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
+  let starttime;
+  try {
+    starttime = BigInt(fields[19]);
+  } catch {
+    return null;
+  }
+  if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgrp) || !Number.isSafeInteger(session)) return null;
+  return { pid, state, ppid, pgrp, session, starttime };
+}
+
+export function selectPosixDescendants(entries, { rootPid, rootExited, rootStartTicks = null }) {
+  const live = entries.filter((entry) => entry && entry.state !== "Z");
+  const rootEntry = live.find((entry) => entry.pid === rootPid);
+  if (rootExited) {
+    // Once waitpid has reaped the child, a live process with the same PID is a reused PID.
+    if (rootEntry) return { reusedRoot: true, targets: [] };
+    const targets = live.filter((entry) =>
+      entry.pid !== rootPid &&
+      (entry.pgrp === rootPid || entry.session === rootPid) &&
+      (rootStartTicks === null || entry.starttime === undefined || entry.starttime >= rootStartTicks),
+    );
+    return { reusedRoot: false, targets };
+  }
+  if (rootEntry && rootStartTicks !== null && rootEntry.starttime !== undefined && rootEntry.starttime !== rootStartTicks) {
+    return { reusedRoot: true, targets: [] };
+  }
+  const targets = live.filter((entry) =>
+    (entry.pid === rootPid || entry.pgrp === rootPid || entry.session === rootPid) &&
+    (rootStartTicks === null || entry.starttime === undefined || entry.starttime >= rootStartTicks),
+  );
+  return { reusedRoot: false, targets };
+}
+
+export function selectWindowsDescendants(entries, {
+  rootPid,
+  rootExited,
+  spawnBeforeMs,
+  spawnAfterMs,
+  exitObservedRealMs = null,
+}) {
+  const minCreationMs = spawnBeforeMs - WINDOWS_CLOCK_SLOP_MS;
+  const maxRootCreationMs = spawnAfterMs + WINDOWS_CLOCK_SLOP_MS;
+  const maxDirectChildMs = (exitObservedRealMs ?? realDateNow()) + WINDOWS_CLOCK_SLOP_MS;
+  const rootEntry = entries.find((entry) => entry.pid === rootPid);
+  const rootMatchesSpawn = Boolean(
+    rootEntry && rootEntry.creationMs >= minCreationMs && rootEntry.creationMs <= maxRootCreationMs,
+  );
+  const includeRoot = !rootExited && rootMatchesSpawn;
+  // Once the direct child has exited, ANY live process with the same PID is treated as
+  // reused (even inside the spawn clock window) and cuts off its descendants.
+  const reusedRoot = rootExited ? Boolean(rootEntry) : Boolean(rootEntry && !rootMatchesSpawn);
+  const reuseCutoffMs = rootExited
+    ? (rootEntry ? rootEntry.creationMs : null)
+    : (rootEntry && rootEntry.creationMs > maxRootCreationMs ? rootEntry.creationMs : null);
+
+  const selected = [];
+  const visited = new Set();
+  if (includeRoot) {
+    selected.push(rootEntry);
+    visited.add(rootEntry.pid);
+  }
+  for (const entry of entries) {
+    if (entry.pid === rootPid || entry.ppid !== rootPid) continue;
+    if (entry.creationMs < minCreationMs || entry.creationMs > maxDirectChildMs) continue;
+    if (reuseCutoffMs !== null && entry.creationMs >= reuseCutoffMs) continue;
+    if (!visited.has(entry.pid)) {
+      visited.add(entry.pid);
+      selected.push(entry);
+    }
+  }
+  for (let index = 0; index < selected.length; index += 1) {
+    const parent = selected[index];
+    for (const entry of entries) {
+      if (visited.has(entry.pid)) continue;
+      if (!includeRoot && entry.pid === rootPid) continue;
+      if (entry.ppid !== parent.pid) continue;
+      // Never pull in a node created earlier than its parent on the same host clock.
+      if (entry.creationMs < parent.creationMs) continue;
+      visited.add(entry.pid);
+      selected.push(entry);
+    }
+  }
+  return {
+    reusedRoot,
+    includeRoot,
+    targets: selected.map(({ pid, creationMs }) => ({ pid, creationMs })),
+  };
+}
+
+export function filterConfirmedWindowsHandles(locked, { rootPid, reuseCutoffTicks = null }) {
+  const confirmedByPid = new Map();
+  const confirmed = [];
+  let unconfirmedSkipped = false;
+  for (const item of locked) {
+    if (item.ppid === rootPid) {
+      if (reuseCutoffTicks === null || item.exactTicks < reuseCutoffTicks) {
+        confirmedByPid.set(item.pid, item);
+        confirmed.push(item);
+      }
+    } else {
+      const parent = confirmedByPid.get(item.ppid);
+      if (parent && item.exactTicks >= parent.exactTicks) {
+        confirmedByPid.set(item.pid, item);
+        confirmed.push(item);
+      } else {
+        unconfirmedSkipped = true;
+      }
+    }
+  }
+  return { confirmed, unconfirmedSkipped };
+}
+
+function readLinuxProcStat(pid) {
+  try {
+    return parseLinuxProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readPosixProcessTable(remainingMs) {
+  if (process.platform === "linux") {
+    const entries = [];
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      const parsed = readLinuxProcStat(Number(name));
+      if (parsed) entries.push(parsed);
+    }
+    return entries;
+  }
+  const result = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,sess=,stat="], {
+    encoding: "utf8",
+    timeout: Math.max(500, remainingMs),
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0 || result.signal !== null) return null;
+  const entries = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)/.exec(line);
+    if (!match) continue;
+    entries.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      pgrp: Number(match[3]),
+      session: Number(match[4]),
+      state: match[5][0],
+    });
+  }
+  return entries;
+}
+
+async function cleanupPosixExitedDescendants(rootPid, { rootStartTicks, cleanupTimeout }) {
+  const cleanupEnd = realDateNow() + cleanupTimeout;
+  let anyKillFailed = false;
+  while (true) {
+    const remainingMs = cleanupEnd - realDateNow();
+    const entries = readPosixProcessTable(remainingMs);
+    if (!entries) return false;
+    const { reusedRoot, targets } = selectPosixDescendants(entries, {
+      rootPid,
+      rootExited: true,
+      rootStartTicks,
+    });
+    if (reusedRoot || targets.length === 0) return !anyKillFailed;
+    for (const target of targets) {
+      if (process.platform === "linux") {
+        const current = readLinuxProcStat(target.pid);
+        if (
+          !current ||
+          current.state === "Z" ||
+          current.starttime !== target.starttime ||
+          (current.pgrp !== rootPid && current.session !== rootPid)
+        ) {
+          continue;
+        }
+      }
+      try {
+        process.kill(target.pid, "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") anyKillFailed = true;
+      }
+    }
+    const left = cleanupEnd - realDateNow();
+    if (left <= 0) return false;
+    await sleep(Math.min(CLEANUP_POLL_MS, left));
+  }
+}
+
+function resolvePowerShell() {
+  if (process.env.SystemRoot) {
+    const full = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (existsSync(full)) return full;
+  }
+  return "powershell.exe";
+}
+
+const WINDOWS_EXITED_CLEANUP_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$cfg = ConvertFrom-Json $env:SVAULT_CLEANUP_CONFIG",
+  "$rootPid = [int]$cfg.rootPid",
+  "$minCreationTicks = [long]$cfg.minCreationTicks",
+  "$maxDirectChildTicks = [long]$cfg.maxDirectChildTicks",
+  "$cleanupEndTicks = [long]$cfg.cleanupEndTicks",
+  "$anyFailed = $false",
+  "while ($true) {",
+  "  $entries = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object {",
+  "    if ($null -ne $_.CreationDate) {",
+  "      [PSCustomObject]@{",
+  "        pid = [int]$_.ProcessId",
+  "        ppid = [int]$_.ParentProcessId",
+  "        cimTicks = [long]$_.CreationDate.ToUniversalTime().Ticks",
+  "      }",
+  "    }",
+  "  })",
+  "  $rootEntry = $null",
+  "  foreach ($e in $entries) { if ($e.pid -eq $rootPid) { $rootEntry = $e; break } }",
+  "  $reuseCutoffTicks = if ($null -ne $rootEntry) { $rootEntry.cimTicks } else { $null }",
+  "  $selected = New-Object System.Collections.ArrayList",
+  "  $visited = @{}",
+  "  foreach ($e in $entries) {",
+  "    if ($e.pid -eq $rootPid -or $e.ppid -ne $rootPid) { continue }",
+  "    if ($e.cimTicks -lt $minCreationTicks -or $e.cimTicks -gt $maxDirectChildTicks) { continue }",
+  "    if ($null -ne $reuseCutoffTicks -and $e.cimTicks -ge $reuseCutoffTicks) { continue }",
+  "    if (-not $visited.ContainsKey($e.pid)) {",
+  "      $visited[$e.pid] = $true",
+  "      [void]$selected.Add($e)",
+  "    }",
+  "  }",
+  "  for ($i = 0; $i -lt $selected.Count; $i++) {",
+  "    $parent = $selected[$i]",
+  "    foreach ($e in $entries) {",
+  "      if ($visited.ContainsKey($e.pid) -or $e.pid -eq $rootPid) { continue }",
+  "      if ($e.ppid -ne $parent.pid) { continue }",
+  "      if ($e.cimTicks -lt $parent.cimTicks) { continue }",
+  "      $visited[$e.pid] = $true",
+  "      [void]$selected.Add($e)",
+  "    }",
+  "  }",
+  "  if ($selected.Count -eq 0) {",
+  "    [PSCustomObject]@{ ok = (-not $anyFailed) } | ConvertTo-Json -Compress",
+  "    exit 0",
+  "  }",
+  "  $locked = @()",
+  "  $killedOrMatched = 0",
+  "  $unconfirmedSkipped = $false",
+  "  try {",
+  "    foreach ($cand in $selected) {",
+  "      $proc = $null",
+  "      try {",
+  "        $proc = [System.Diagnostics.Process]::GetProcessById($cand.pid)",
+  "      } catch [System.ArgumentException] {",
+  "        continue",
+  "      } catch [System.InvalidOperationException] {",
+  "        continue",
+  "      } catch {",
+  "        $anyFailed = $true",
+  "        continue",
+  "      }",
+  "      $keep = $false",
+  "      try {",
+  "        # Explicitly open and pin the underlying native handle on .NET Framework before HasExited/StartTime.",
+  "        [void]$proc.Handle",
+  "        if (-not $proc.HasExited) {",
+  "          $exactTicks = [long]$proc.StartTime.ToUniversalTime().Ticks",
+  "          # Win32_Process.CreationDate is DMTF microsecond-truncated (10 ticks = 1 us).",
+  "          # Keep this explicitly pinned handle open across verification and Kill().",
+  "          $exactUsTicks = $exactTicks - ($exactTicks % 10)",
+  "          if ($exactUsTicks -eq $cand.cimTicks) {",
+  "            $locked += [PSCustomObject]@{ pid = $cand.pid; ppid = $cand.ppid; exactTicks = $exactTicks; proc = $proc }",
+  "            $keep = $true",
+  "          }",
+  "        }",
+  "      } catch [System.InvalidOperationException] {",
+  "      } catch {",
+  "        $anyFailed = $true",
+  "      } finally {",
+  "        if (-not $keep) { $proc.Dispose() }",
+  "      }",
+  "    }",
+  "    $confirmedByPid = @{}",
+  "    $toKill = New-Object System.Collections.ArrayList",
+  "    foreach ($item in $locked) {",
+  "      if ($item.ppid -eq $rootPid) {",
+  "        if ($null -eq $reuseCutoffTicks -or $item.exactTicks -lt $reuseCutoffTicks) {",
+  "          $confirmedByPid[$item.pid] = $item",
+  "          [void]$toKill.Add($item)",
+  "        }",
+  "      } else {",
+  "        if ($confirmedByPid.ContainsKey($item.ppid) -and $item.exactTicks -ge $confirmedByPid[$item.ppid].exactTicks) {",
+  "          $confirmedByPid[$item.pid] = $item",
+  "          [void]$toKill.Add($item)",
+  "        } else {",
+  "          $anyFailed = $true",
+  "          $unconfirmedSkipped = $true",
+  "        }",
+  "      }",
+  "    }",
+  "    $killedOrMatched = $toKill.Count",
+  "    foreach ($item in $toKill) {",
+  "      try {",
+  "        if (-not $item.proc.HasExited) {",
+  "          $item.proc.Kill()",
+  "          [void]$item.proc.WaitForExit(3000)",
+  "        }",
+  "      } catch [System.InvalidOperationException] {",
+  "      } catch {",
+  "        $exitedNow = $false",
+  "        try { $exitedNow = $item.proc.HasExited } catch {}",
+  "        if (-not $exitedNow) { $anyFailed = $true }",
+  "      }",
+  "    }",
+  "  } finally {",
+  "    foreach ($item in $locked) { try { $item.proc.Dispose() } catch {} }",
+  "  }",
+  "  if ($killedOrMatched -eq 0 -and $unconfirmedSkipped) {",
+  "    [PSCustomObject]@{ ok = $false } | ConvertTo-Json -Compress",
+  "    exit 0",
+  "  }",
+  "  if ([DateTime]::UtcNow.Ticks -ge $cleanupEndTicks) {",
+  "    [PSCustomObject]@{ ok = $false } | ConvertTo-Json -Compress",
+  "    exit 0",
+  "  }",
+  `  Start-Sleep -Milliseconds ${CLEANUP_POLL_MS}`,
+  "}",
+].join("\n");
+
+function cleanupWindowsExitedDescendants(rootPid, {
+  spawnBeforeMs,
+  exitObservedRealMs,
+  cleanupTimeout,
+}) {
+  const nowMs = realDateNow();
+  const cleanupEndMs = nowMs + cleanupTimeout;
+  const config = {
+    rootPid,
+    minCreationTicks: msToDotNetTicks(spawnBeforeMs - WINDOWS_CLOCK_SLOP_MS),
+    maxDirectChildTicks: msToDotNetTicks((exitObservedRealMs ?? nowMs) + WINDOWS_CLOCK_SLOP_MS),
+    cleanupEndTicks: msToDotNetTicks(cleanupEndMs),
+  };
+  const env = { ...process.env, SVAULT_CLEANUP_CONFIG: JSON.stringify(config) };
+  const result = spawnSync(
+    resolvePowerShell(),
+    ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_EXITED_CLEANUP_SCRIPT],
+    {
+      env,
+      encoding: "utf8",
+      timeout: Math.max(1_000, cleanupTimeout + 2_000),
+      windowsHide: true,
+    },
+  );
+  if (result.error || result.status !== 0 || result.signal !== null) return false;
+  try {
+    return JSON.parse(result.stdout.trim()).ok === true;
+  } catch {
+    return false;
+  }
+}
 
 export function inside(root, path) {
   const rel = relative(root, path);
@@ -58,11 +445,15 @@ export async function runLoggedCommand(command, args, {
     return { status: null, signal: null, exit_observed: false,
       error: commandError(remaining <= 0 ? "ETIMEDOUT" : "EPARENTLOST") };
   }
+  const spawnBeforeMs = realDateNow();
   const child = spawn(command, args, { ...options, detached: process.platform !== "win32", windowsHide: true });
+  const rootStartTicks = process.platform === "linux" && child.pid ? readLinuxProcStat(child.pid)?.starttime ?? null : null;
   let observed;
+  let exitObservedRealMs = null;
   const exited = new Promise((accept) => {
     child.once("error", (error) => accept({ status: null, signal: null, exit_observed: false, error }));
     child.once("exit", (status, signal) => {
+      exitObservedRealMs = realDateNow();
       observed = { status, signal, exit_observed: true, exit_observed_at: Date.now() };
       accept(observed);
     });
@@ -84,7 +475,20 @@ export async function runLoggedCommand(command, args, {
     if (first !== expired && first !== lost) {
       // An exit callback can run before the timer callback even after the shared deadline.
       if (first.exit_observed_at >= deadline) {
-        return { ...first, error: commandError("ETIMEDOUT"), cleanup_confirmed: false };
+        let cleanupConfirmed = false;
+        if (first.exit_observed && child.pid) {
+          cleanupConfirmed = process.platform === "win32"
+            ? cleanupWindowsExitedDescendants(child.pid, {
+              spawnBeforeMs,
+              exitObservedRealMs,
+              cleanupTimeout,
+            })
+            : await cleanupPosixExitedDescendants(child.pid, {
+              rootStartTicks,
+              cleanupTimeout,
+            });
+        }
+        return { ...first, error: commandError("ETIMEDOUT"), cleanup_confirmed: cleanupConfirmed };
       }
       return first;
     }
@@ -99,27 +503,55 @@ export async function runLoggedCommand(command, args, {
     }
 
     const code = first === lost && Date.now() < deadline ? "EPARENTLOST" : "ETIMEDOUT";
+    const cleanupStart = realDateNow();
     let treeStopped = false;
     if (child.pid && process.platform === "win32") {
-      // 必须在父进程仍存活时按 PID 找树，不能先 child.kill()。
-      const killed = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore", windowsHide: true, timeout: cleanupTimeout,
-      });
-      treeStopped = !killed.error && killed.status === 0;
+      if (!observed) {
+        // 必须在父进程仍存活时按 PID 找树，不能先 child.kill()；保留原生 taskkill /T 路径不依赖 CIM。
+        const killed = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore", windowsHide: true, timeout: cleanupTimeout,
+        });
+        treeStopped = !killed.error && killed.status === 0;
+      } else {
+        treeStopped = cleanupWindowsExitedDescendants(child.pid, {
+          spawnBeforeMs,
+          exitObservedRealMs,
+          cleanupTimeout,
+        });
+      }
     } else if (child.pid) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
+      if (!observed) {
+        const currentRoot = process.platform === "linux" ? readLinuxProcStat(child.pid) : null;
+        const reused = Boolean(
+          currentRoot && rootStartTicks !== null && currentRoot.starttime !== rootStartTicks,
+        );
+        if (!reused) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+            treeStopped = true;
+          } catch (error) {
+            treeStopped = error.code === "ESRCH";
+          }
+        }
+      } else {
         treeStopped = true;
-      } catch (error) {
-        treeStopped = error.code === "ESRCH";
       }
     }
-    const last = await Promise.race([exited, wait(cleanupTimeout)]);
-    if (last === expired) child.unref();
+    const remainingWait = Math.max(0, cleanupTimeout - (realDateNow() - cleanupStart));
+    const last = await Promise.race([exited, wait(remainingWait)]);
+    if (last === expired) {
+      child.unref();
+    } else if (child.pid && process.platform !== "win32" && observed) {
+      const remainingAfterExit = Math.max(0, cleanupTimeout - (realDateNow() - cleanupStart));
+      treeStopped = treeStopped && await cleanupPosixExitedDescendants(child.pid, {
+        rootStartTicks,
+        cleanupTimeout: remainingAfterExit,
+      });
+    }
     return {
       status: null, signal: null, exit_observed: false, ...observed,
       error: commandError(code),
-      cleanup_confirmed: treeStopped && last !== expired && !!observed,
+      cleanup_confirmed: treeStopped && last !== expired && Boolean(observed),
     };
   } finally {
     clearTimeout(timer);

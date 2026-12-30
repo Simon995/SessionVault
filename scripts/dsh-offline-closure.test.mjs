@@ -1,28 +1,157 @@
 /** 只用固定 Git 归档和合成包；任何 SDK 或工具都不应被执行。 */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  accessSync,
+  constants as fsConstants,
+  copyFileSync,
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createProtectedRun, runLoggedJsonCommand } from "../tests/fixtures/dsh-v4/io-harness.mjs";
+import { localPath } from "./dsh-offline-paths.mjs";
 import { hashFile, sha256, treeDigest } from "./dsh-tree-digest.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const candidateCommit = "6247494ddb771f11ff89b81355a2806457e9980d";
 const target = "x86_64-unknown-linux-gnu";
 const versions = ["0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.2"];
-const run = createProtectedRun(repo, "dsh-offline-test-");
+const TEST_ROOT_ENV = "SVAULT_DSH_OFFLINE_TEST_ROOT";
+const HOST_CARGO_ENV = "SVAULT_DSH_OFFLINE_CARGO";
+const HOST_RUSTC_ENV = "SVAULT_DSH_OFFLINE_RUSTC";
+const REQUIRE_CANDIDATE_ENV = "SVAULT_DSH_OFFLINE_REQUIRE_CANDIDATE";
+const HOST_LOOKUP_TIMEOUT_MS = 15_000;
+
+function findAmbientCargoConfig(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    for (const name of ["config", "config.toml"]) {
+      const config = join(dir, ".cargo", name);
+      if (lstatSync(config, { throwIfNoEntry: false })) return config;
+    }
+    if (dirname(dir) === dir) break;
+  }
+  return null;
+}
+
+function createFixtureRun(configuredRoot = process.env[TEST_ROOT_ENV]) {
+  if (configuredRoot === undefined || configuredRoot === "") {
+    return createProtectedRun(repo, "dsh-offline-test-");
+  }
+  const isolatedRoot = localPath(configuredRoot, "directory");
+  const ambient = findAmbientCargoConfig(isolatedRoot);
+  assert(!ambient, "isolated fixture root has ambient Cargo configuration in its directory chain");
+  const created = createProtectedRun(isolatedRoot, "dsh-offline-test-");
+  assert(!findAmbientCargoConfig(created), "created isolated fixture run has ambient Cargo configuration");
+  return created;
+}
+
+function getEnvInsensitive(sourceEnv, targetKey) {
+  const upper = targetKey.toUpperCase();
+  const entry = Object.entries(sourceEnv).find(([key]) => key.toUpperCase() === upper);
+  return entry?.[1];
+}
+
+function findExecutableInPath(role, pathValue) {
+  const names = process.platform === "win32" ? [`${role}.exe`, role] : [role];
+  for (const dir of (pathValue ?? "").split(delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const candidate = join(dir, name);
+      try {
+        accessSync(candidate, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+        const resolved = realpathSync.native(candidate);
+        if (lstatSync(resolved).isFile()) return localPath(resolved, "file");
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function resolveHostToolchains(sourceEnv = process.env, {
+  lookupTimeout = HOST_LOOKUP_TIMEOUT_MS,
+  rustupExe = "rustup",
+  rustupArgs = (role) => ["which", role],
+} = {}) {
+  const explicitCargo = sourceEnv[HOST_CARGO_ENV];
+  const explicitRustc = sourceEnv[HOST_RUSTC_ENV];
+  const hasCargo = explicitCargo !== undefined && explicitCargo !== "";
+  const hasRustc = explicitRustc !== undefined && explicitRustc !== "";
+  if (hasCargo || hasRustc) {
+    assert(hasCargo && hasRustc, `${HOST_CARGO_ENV} and ${HOST_RUSTC_ENV} must both be set`);
+    return {
+      cargo: localPath(explicitCargo, "file"),
+      rustc: localPath(explicitRustc, "file"),
+    };
+  }
+  const lookupEnv = {
+    ...Object.fromEntries(Object.entries(sourceEnv).filter(([key]) => !/^RUSTUP_AUTO_INSTALL$/i.test(key))),
+    RUSTUP_AUTO_INSTALL: "0",
+  };
+  return Object.fromEntries(["cargo", "rustc"].map((role) => {
+    const result = spawnSync(rustupExe, rustupArgs(role), {
+      cwd: repo,
+      env: lookupEnv,
+      encoding: "utf8",
+      timeout: lookupTimeout,
+      windowsHide: true,
+    });
+    if (!result.error && result.status === 0 && result.signal === null) {
+      const resolved = result.stdout.trim();
+      assert(resolved, `rustup returned an empty path for ${role}`);
+      return [role, localPath(realpathSync.native(resolved), "file")];
+    }
+    if (result.error?.code === "ENOENT") {
+      const fromPath = findExecutableInPath(role, getEnvInsensitive(sourceEnv, "PATH"));
+      assert(fromPath, `could not locate host ${role} without rustup; set ${HOST_CARGO_ENV} and ${HOST_RUSTC_ENV}`);
+      return [role, fromPath];
+    }
+    const detail = result.error?.code ?? `rc=${result.status}${result.signal ? `, signal=${result.signal}` : ""}`;
+    assert.fail(`host ${role} lookup via rustup failed (${detail}); set ${HOST_CARGO_ENV} and ${HOST_RUSTC_ENV}`);
+  }));
+}
+
+function inspectGitCandidate(repoDir, commitHash) {
+  const gitEnv = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" };
+  const exists = spawnSync("git", ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${commitHash}^{commit}`], {
+    cwd: repoDir,
+    env: gitEnv,
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  assert.ifError(exists.error);
+  assert.equal(exists.signal, null);
+  if (exists.status === 0 && exists.stdout.trim() === commitHash) {
+    return { present: true, shallow: false };
+  }
+  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
+    cwd: repoDir,
+    env: gitEnv,
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  assert.ifError(shallow.error);
+  assert.equal(shallow.signal, null);
+  assert.equal(shallow.status, 0, shallow.stderr);
+  return { present: false, shallow: shallow.stdout.trim() === "true" };
+}
+
+const run = createFixtureRun();
 const bundle = join(run, "bundle");
 const manifest = join(run, "expected.json");
 const source = join(bundle, "source");
 const checker = "scripts/check-dsh-offline-closure.mjs";
 const fixtureRepo = join(run, "git-fixture");
-const realSource = join(run, "candidate-source");
-mkdirSync(realSource);
-execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "--output", join(run, "source.tar"), candidateCommit], { cwd: repo });
-// GNU tar treats a drive-letter colon in an archive argument as a remote host.
-execFileSync("tar", ["-xf", "source.tar", "-C", "candidate-source"], { cwd: run });
 
 function write(path, value) {
   mkdirSync(dirname(path), { recursive: true });
@@ -431,8 +560,30 @@ test("Cargo requires every locked archive and verifies the lock checksum indepen
   blocked("cargo_dependencies", /tree digest mismatch/, { expectation: { ...expected, cargoSha256: "0".repeat(64) } });
 });
 
-test("the fixed candidate lock is parsed and rejects a bundle with no locked real archives", () => {
+test("the fixed candidate lock is parsed and rejects a bundle with no locked real archives", (t) => {
+  const requireCandidate = process.env[REQUIRE_CANDIDATE_ENV] === "1";
+  const status = inspectGitCandidate(repo, candidateCommit);
+  if (!status.present) {
+    if (status.shallow && !requireCandidate) {
+      return t.skip(`shallow clone omits historical commit ${candidateCommit.slice(0, 7)}`);
+    }
+    assert.fail(`missing historical candidate commit ${candidateCommit} in ${status.shallow ? "strict shallow" : "non-shallow"} repository`);
+  }
   // Reuse the real Git blob check for 6247494 without reading any actual dependency cache.
+  const realSource = join(run, "candidate-source");
+  mkdirSync(realSource);
+  execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "--output", join(run, "source.tar"), candidateCommit], {
+    cwd: repo,
+    env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" },
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  // GNU tar treats a drive-letter colon in an archive argument as a remote host.
+  execFileSync("tar", ["-xf", "source.tar", "-C", "candidate-source"], {
+    cwd: run,
+    timeout: 30_000,
+    windowsHide: true,
+  });
   const syntheticSource = join(run, "synthetic-source");
   renameSync(source, syntheticSource);
   renameSync(realSource, source);
@@ -452,6 +603,151 @@ test("the fixed candidate lock is parsed and rejects a bundle with no locked rea
     renameSync(source, realSource);
     renameSync(syntheticSource, source);
   }
+});
+
+test("shallow clones are distinguished for fixture skip while the formal closure gate still requires the commit object", () => {
+  const originRepo = join(run, "shallow-origin");
+  const shallowRepo = join(run, "shallow-clone");
+  mkdirSync(originRepo);
+  const gitAt = (cwd, ...args) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], {
+    cwd,
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_AUTHOR_NAME: "fixture",
+      GIT_AUTHOR_EMAIL: "fixture@example.com",
+      GIT_COMMITTER_NAME: "fixture",
+      GIT_COMMITTER_EMAIL: "fixture@example.com",
+      GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+    },
+  }).trim();
+  gitAt(originRepo, "init", "--quiet", "--template=");
+  write(join(originRepo, "Cargo.toml"), readFileSync(join(source, "Cargo.toml")));
+  write(join(originRepo, "Cargo.lock"), readFileSync(lock));
+  write(join(originRepo, "src", "lib.rs"), readFileSync(join(source, "src", "lib.rs")));
+  gitAt(originRepo, "add", "--", "Cargo.toml", "Cargo.lock", "src/lib.rs");
+  gitAt(originRepo, "commit", "--quiet", "-m", "historical commit");
+  const historical = gitAt(originRepo, "rev-parse", "HEAD");
+  write(join(originRepo, "src", "lib.rs"), `${rustSource}\n// second\n`);
+  gitAt(originRepo, "add", "--", "src/lib.rs");
+  gitAt(originRepo, "commit", "--quiet", "-m", "tip commit");
+  gitAt(run, "clone", "--quiet", "--depth", "1", pathToFileURL(originRepo).href, shallowRepo);
+
+  assert.deepEqual(inspectGitCandidate(originRepo, historical), { present: true, shallow: false });
+  assert.deepEqual(inspectGitCandidate(originRepo, "0".repeat(40)), { present: false, shallow: false });
+  assert.deepEqual(inspectGitCandidate(shallowRepo, historical), { present: false, shallow: true });
+
+  for (const name of [checker, "scripts/dsh-offline-paths.mjs", "scripts/dsh-offline-cargo-lock.py",
+    "scripts/dsh-offline-toolcheck.py", "scripts/dsh-installed.mjs", "scripts/dsh-tree-digest.mjs",
+    "scripts/dsh-v4-usage-entries.mjs"]) {
+    write(join(shallowRepo, name), readFileSync(join(repo, name)));
+  }
+  blocked("source_tree", /invalid_or_unreadable_input|candidate is not the expected commit/, {
+    trustedRepo: shallowRepo,
+    selectedCommit: historical,
+    expectation: { ...expected, commit: historical },
+  });
+});
+
+test("isolated fixture root preflight rejects ambient Cargo configs and links while accepting clean roots", () => {
+  const cleanRoot = join(run, "clean-isolated-root");
+  mkdirSync(cleanRoot);
+  if (!findAmbientCargoConfig(cleanRoot)) {
+    const isolated = createFixtureRun(cleanRoot);
+    assert(isolated.startsWith(join(cleanRoot, "target")));
+  }
+  for (const name of ["config", "config.toml"]) {
+    const dirtyAncestor = join(run, `dirty-ancestor-${name}`);
+    const childRoot = join(dirtyAncestor, "child-root");
+    mkdirSync(childRoot, { recursive: true });
+    write(join(dirtyAncestor, ".cargo", name), "[net]\noffline = false\n");
+    assert.throws(() => createFixtureRun(childRoot), /ambient Cargo configuration/);
+  }
+  const linkedRoot = join(run, "linked-isolated-root");
+  symlinkSync(cleanRoot, linkedRoot, "junction");
+  assert.throws(() => createFixtureRun(linkedRoot), /linked input/);
+  assert.throws(() => createFixtureRun("relative-root"), /absolute path required/);
+});
+
+test("host toolchain resolver supports explicit paths, disables rustup auto-install, and enforces lookup timeout", () => {
+  const explicitDir = join(run, "explicit-tools");
+  const fakeCargo = join(explicitDir, process.platform === "win32" ? "cargo.exe" : "cargo");
+  const fakeRustc = join(explicitDir, process.platform === "win32" ? "rustc.exe" : "rustc");
+  write(fakeCargo, "cargo-fixture");
+  write(fakeRustc, "rustc-fixture");
+  if (process.platform !== "win32") {
+    chmodSync(fakeCargo, 0o755);
+    chmodSync(fakeRustc, 0o755);
+  }
+
+  assert.deepEqual(
+    resolveHostToolchains({
+      PATH: "",
+      RUSTUP_TOOLCHAIN: "missing-fixture-toolchain",
+      [HOST_CARGO_ENV]: fakeCargo,
+      [HOST_RUSTC_ENV]: fakeRustc,
+    }),
+    { cargo: realpathSync.native(fakeCargo), rustc: realpathSync.native(fakeRustc) },
+  );
+  assert.throws(
+    () => resolveHostToolchains({ [HOST_CARGO_ENV]: fakeCargo }),
+    /must both be set/,
+  );
+  assert.throws(
+    () => resolveHostToolchains({ [HOST_CARGO_ENV]: "relative-cargo", [HOST_RUSTC_ENV]: fakeRustc }),
+    /absolute path required/,
+  );
+
+  // When rustup is absent (ENOENT), lookup falls back to PATH without invoking auto-install.
+  assert.deepEqual(
+    resolveHostToolchains({ PATH: explicitDir }, { rustupExe: join(run, "missing-rustup") }),
+    { cargo: realpathSync.native(fakeCargo), rustc: realpathSync.native(fakeRustc) },
+  );
+  assert.throws(
+    () => resolveHostToolchains({ PATH: "" }, { rustupExe: join(run, "missing-rustup") }),
+    /could not locate host cargo without rustup/,
+  );
+
+  // Default rustup lookup passes RUSTUP_AUTO_INSTALL=0 and fails fast on a missing toolchain.
+  const rustupProbeEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^RUSTUP_AUTO_INSTALL$/i.test(key))),
+    RUSTUP_AUTO_INSTALL: "0",
+  };
+  const rustupProbe = spawnSync("rustup", ["--version"], {
+    env: rustupProbeEnv,
+    encoding: "utf8",
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  if (!rustupProbe.error && rustupProbe.status === 0) {
+    assert.throws(
+      () => resolveHostToolchains({
+        ...process.env,
+        [HOST_CARGO_ENV]: "",
+        [HOST_RUSTC_ENV]: "",
+        RUSTUP_AUTO_INSTALL: "1",
+        RUSTUP_TOOLCHAIN: "not-installed-offline-fixture-toolchain",
+        HTTP_PROXY: "http://127.0.0.1:1",
+        HTTPS_PROXY: "http://127.0.0.1:1",
+      }, { lookupTimeout: 5_000 }),
+      /host cargo lookup via rustup failed/,
+    );
+  }
+
+  // Enforce timeout on a stalled toolchain lookup process without invoking a shell.
+  assert.throws(
+    () => resolveHostToolchains({ PATH: "" }, {
+      rustupExe: process.execPath,
+      rustupArgs: () => ["--eval", "setTimeout(() => {}, 10000)"],
+      lookupTimeout: 250,
+    }),
+    /ETIMEDOUT/,
+  );
 });
 
 test("one supported SDK version cannot substitute for another", () => {
@@ -515,9 +811,7 @@ test("no default root, linked root or linked SDK material is accepted", () => {
 });
 
 test("qualification binds both native receipts before any build or SDK import", async (t) => {
-  const host = Object.fromEntries(["cargo", "rustc"].map((role) => [role, realpathSync.native(
-    execFileSync("rustup", ["which", role], { cwd: repo, encoding: "utf8" }).trim(),
-  )]));
+  const host = resolveHostToolchains();
   const locked = readFileSync(lock);
   const indexSha256 = treeDigest(index).sha256;
   const metadataTools = { node: hashFile(process.execPath), cargo: hashFile(host.cargo), rustc: hashFile(host.rustc) };
