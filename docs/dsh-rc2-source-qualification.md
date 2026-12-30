@@ -20,7 +20,7 @@
 | `dsh-session-persistence-jsonl` 入口 SHA-256 | `69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7` |
 | `dsh-token-meter` 入口 SHA-256 | `0f27f128e12aaecdf360de1f2c974d5d759bc1002c5a3de560322669d200cb9a` |
 
-安装包文件树的取数方法由 `scripts/verify-dsh-rc2-qualification.mjs` 的 `treeDigest` 固定：递归按名称排序，拒绝包内链接，以 `[相对路径, 文件 SHA-256]` 列表的 JSON 字节计算 SHA-256。所列模块入口另取解析后文件的 SHA-256。这不是整个依赖闭包的摘要，也不证明 npm 安装字节可以从所列源码提交可重现构建。
+验收驱动通过 `scripts/dsh-tree-digest.mjs` 计算安装包文件树摘要。每层按 `localeCompare(..., "en")` 对名称排序，递归遍历，拒绝包内链接，以 `[根相对路径（使用 /）, 文件 SHA-256]` 列表的 JSON 字节计算 SHA-256。所列模块入口另取解析后文件的 SHA-256。表中的摘要只覆盖核心包目录。用同一源码提交重建 npm 安装字节仍待验证。
 
 ## 最终嵌入 loader 的 binary
 
@@ -106,4 +106,33 @@ Linux 完整验收矩阵、远端、真实 Host/UI、真实模型与真库兼容
 
 ## 2026-12-03 本地证据归档
 
-归档 `target/rc2-qualification-archive-a1435f5/` 包含旧工作树的 `Cargo.lock`、普通文件和逐项 SHA-256 清单；最终 `status.json` 与上文固定的 snapshot binary 均在。夹具的 12 个 NTFS junction 指向工作树外，只将链接记录写入清单，不跟随或复制目标。归档不构成独立可复跑的外部依赖闭包；原工作树与分支保留。清单含本机链接目标，不入库、不公开。
+归档 `target/rc2-qualification-archive-a1435f5/` 包含旧工作树的 `Cargo.lock`、普通文件和逐项 SHA-256 清单，最终 `status.json` 与上文固定的 snapshot binary 均在。夹具的 12 个 NTFS junction 指向工作树外，清单只记录链接。当前登记的工作树和本地分支中已无旧 rc.2 工作树及其分支。原提交 `a1435f5` 仍可从 `main` 到达。归档不构成可独立复跑的外部依赖闭包。清单含本机链接目标，仅留在本机。
+
+## 离线材料预检
+
+`check-dsh-offline-closure.mjs` 从可信开发工作树运行，使用宿主可信的 Node、Git、uv 和已具备 `tomllib` 的 Python。传入完整 SessionVault 提交、目标平台、本地材料目录、目录外的期望 JSON 和 `--manifest-sha256`。调用者须通过独立可信渠道事先得到这个摘要；不能现场对收到的 JSON 取哈希并把所得值当信任依据。预检先对实际读到的清单字节核摘要，再读取清单内容。运行期间保持输入稳定；Windows 下绝对路径须带本地盘符，输入路径及受检树不接受符号链接和 junction。静态工具校验仅接受 `x86_64-unknown-linux-gnu`，宿主无需运行该目标二进制。
+
+| 材料目录中的位置 | 检查内容 |
+| --- | --- |
+| `candidate.json` | 原候选 manifest 文件的字节摘要 |
+| `source/` | `Cargo.lock` 的字节摘要和全部已跟踪文件的 Git blob；提交须已存在于本地可信 Git 对象库。可用 `git -c core.autocrlf=false -c core.eol=lf archive` 为本候选生成源树归档，解包后保留 blob 字节。 |
+| `toolchain/` | `receipt.json` 和工具制品。回执含 `target`，以及 `tools` 中每个工具的 `version` 及以 `/` 分隔的相对 `path`。实际文件须匹配独立清单中该工具角色的 SHA-256；不同角色不得复用同一摘要。命令制品须是目标 ELF 可执行文件；`zstandard` 须是带 x86-64 `manylinux` 标签且含目标原生 `.so` 的 wheel，同一 `.dist-info/` 下须有 `WHEEL`、`METADATA` 和非空 `RECORD`。 |
+| `cargo/` | **仅原始归档**。每个 crates.io 锁项对应根下的 `<name>-<version>.crate`，原始归档的 SHA-256 必须等于 `Cargo.lock` 的校验值。覆盖锁中所有 registry 记录（含其他平台条件项），缺件和额外文件均拒绝。仅支持当前单包仓和 crates.io 来源；遇到 workspace、Git 及其他源会阻塞。此目录不是 Cargo 可直接消费的 registry/vendor。 |
+| `sdk/<version>/` | 每版独立安装树。入口为 `node_modules/@deepseek-ai/dsh/package.json`；用验证宿主的 Node `require.resolve` 核对 `dsh-session`、`dsh-session-format-v3-to-v4`、`dsh-session-persistence-jsonl`、`dsh-token-meter`、`dsh-llm`（含 `assistant-stream` 子路径）及 `cordis`。从实际解析到的 meter 入口目录另查 `types/turn-usage.js` 和 `types/usage-projection.js`，不是从包根推算。结果都须是各自包内的 JavaScript 普通文件，不加载或执行。 |
+
+期望 JSON 的 `schemaVersion` 为 `3`，`commit` 与 `target` 须与命令行相同。四个必填摘要为 `lockSha256`、`candidateManifestSha256`、`toolchainSha256`、`cargoSha256`。`tools` 按角色提供 `{version, sha256}`，必须包含 `git`、`cc`、`rustc`、`cargo`、`rustfmt`、`clippy`、`node`、`uv`、`python` 和 `zstandard`。每条工具身份须来自独立可信材料；不能根据待核目录里的文件或回执补写缺失记录。`sdk` 按 `0.2.1-rc.5`、`0.2.2-rc.1`、`0.2.2-rc.2` 分别提供 `packageSha256`（核心包目录）和 `installationSha256`（整个版本目录）。摘要均为 64 位小写十六进制。文件取原字节，目录记录根相对路径及文件摘要。每层沿用 `en` 排序，排序相等的不同名称按原始 UTF-8 字节排序，避免结果依赖文件系统枚举顺序。Git 树与归档文件名都要求 UTF-8 原字节可往返，拒绝会被解码成替换字符的非法字节。
+
+重算树摘要时使用同一 Node 版本、ICU 和 locale 数据。`localeCompare(..., "en")` 的主排序取决于该运行时，按原始 UTF-8 字节排序只处理主排序并列。单独运行归档门时由调用者固定宿主运行时，资格驱动也核对宿主 Node 可执行文件的摘要。静态 SDK 检查只用宿主 Node 的 `require.resolve` 定位直接入口。目标 Node 的 `import` 条件、传递依赖和加载结果须另行运行验证。
+
+wheel 检查要求 `RECORD` 为普通条目且非空。在 ZIP 的解压预算内分块读到结束，核对读取字节数及 ZIP CRC。合成对照使用完整的 `RECORD` 和只改动末段内容、保留原 CRC 的归档。逐条 CSV 内容和成员哈希留给安装验证。规范来源（2026-12-07 查证）见 [PyPA Wheel binary distribution format](https://packaging.python.org/en/latest/specifications/binary-distribution-format/)。
+
+```sh
+node scripts/check-dsh-offline-closure.mjs --root "<absolute-bundle>" --manifest "<absolute-expected-json>" --manifest-sha256 "<independently-pinned-sha256>" --commit 6247494ddb771f11ff89b81355a2806457e9980d --target x86_64-unknown-linux-gnu
+node --test scripts/dsh-offline-closure.test.mjs scripts/dsh-offline-cargo-layout.test.mjs scripts/dsh-installed.test.mjs
+```
+
+缺件、不能确认材料或比对不符时返回 `status: blocked` 和首个失败阶段，退出码为 `1`。静态检查成功时返回 `status: archive_only`、`cargo.verifiedArchives` 和 `cargo.offlineBuildReady: false`，退出码为 `0`。两种结果均返回 `matrix: not_run`。工具身份来自钉定清单，不从二进制自报版本推断；目标机 ABI、Rust 动态库和 sysroot、Cargo 离线构建和 SDK 传递依赖仍待独立验证。
+
+[Cargo 本地布局预检](dsh-cargo-offline-layout.md)用相同的锁与 `.crate` 验证本地索引能否解析，返回 `layout_verified`。[资格驱动的离线预检](dsh-cargo-offline-layout.md#资格驱动的离线预检)再把两项检查绑定到同一份期望清单及实际材料，保留各自的原生退出证据。另用 `6247494` 的源码和锁核验缺归档时会阻塞，测试只用合成依赖和独占 Cargo 缓存。
+
+旧归档缺候选 manifest 原件、三套完整 SDK 安装树、旧 SDK 的独立期望摘要，以及离线工具链和依赖材料。表中的 rc.2 核心包摘要只覆盖原实验安装的部分字节，不能填作完整安装树摘要。历史复验使用 `a1435f5` 与对应旧锁；新候选复验使用 `6247494` 或另行固定的候选提交及其锁。Linux 完整矩阵与两套旧 SDK 的当前候选完整矩阵仍待运行。

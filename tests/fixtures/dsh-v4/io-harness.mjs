@@ -2,11 +2,13 @@
 import assert from "node:assert/strict";
 import { fork, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
-import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 const DEADLINE_MS = 15_000;
+const COMMAND_DEADLINE_ENV = "SVAULT_COMMAND_DEADLINE";
+const commandError = (code) => Object.assign(new Error(code), { code });
 
 export function inside(root, path) {
   const rel = relative(root, path);
@@ -44,29 +46,59 @@ export function createProtectedRun(repo, prefix) {
 /** 超时时先终止进程树，再等待直接子进程退出；适用于输出直接写入文件的核验命令。 */
 export async function runLoggedCommand(command, args, {
   timeout,
+  deadline = Date.now() + timeout,
+  cancellation,
+  superviseChildren = false,
   cleanupTimeout = 10_000,
   ...options
 }) {
-  const child = spawn(command, args, {
-    ...options,
-    detached: process.platform !== "win32",
-    windowsHide: true,
-  });
-  let failure;
-  child.on("error", (error) => { failure = error; });
+  assert(Number.isSafeInteger(deadline), "a command requires a deadline");
+  const remaining = deadline - Date.now();
+  if (remaining <= 0 || cancellation?.aborted) {
+    return { status: null, signal: null, exit_observed: false,
+      error: commandError(remaining <= 0 ? "ETIMEDOUT" : "EPARENTLOST") };
+  }
+  const child = spawn(command, args, { ...options, detached: process.platform !== "win32", windowsHide: true });
+  let observed;
   const exited = new Promise((accept) => {
-    child.once("close", (status, signal) => accept({ status, signal }));
+    child.once("error", (error) => accept({ status: null, signal: null, exit_observed: false, error }));
+    child.once("exit", (status, signal) => {
+      observed = { status, signal, exit_observed: true, exit_observed_at: Date.now() };
+      accept(observed);
+    });
   });
   const expired = Symbol("expired");
+  const lost = Symbol("lost");
   let timer;
-  const wait = (deadline) => new Promise((accept) => {
-    timer = setTimeout(() => accept(expired), deadline);
+  let onLost;
+  const wait = (ms) => new Promise((accept) => {
+    timer = setTimeout(() => accept(expired), ms);
+  });
+  const interrupted = new Promise((accept) => {
+    onLost = () => accept(lost);
+    cancellation?.addEventListener("abort", onLost, { once: true });
   });
   try {
-    const first = await Promise.race([exited, wait(timeout)]);
+    const first = await Promise.race([exited, wait(Math.max(0, deadline - Date.now())), interrupted]);
     clearTimeout(timer);
-    if (first !== expired) return { ...first, error: failure };
+    if (first !== expired && first !== lost) {
+      // An exit callback can run before the timer callback even after the shared deadline.
+      if (first.exit_observed_at >= deadline) {
+        return { ...first, error: commandError("ETIMEDOUT"), cleanup_confirmed: false };
+      }
+      return first;
+    }
 
+    if (superviseChildren) {
+      // Give the watchdog time to publish the stage outcome before a tree kill can reach it.
+      // The watchdog's own deadline still stops the command at the original cutoff.
+      if (child.connected) child.disconnect();
+      const settled = await Promise.race([exited, wait(cleanupTimeout)]);
+      clearTimeout(timer);
+      if (settled !== expired) return { ...settled, error: commandError("ETIMEDOUT") };
+    }
+
+    const code = first === lost && Date.now() < deadline ? "EPARENTLOST" : "ETIMEDOUT";
     let treeStopped = false;
     if (child.pid && process.platform === "win32") {
       // 必须在父进程仍存活时按 PID 找树，不能先 child.kill()。
@@ -85,18 +117,18 @@ export async function runLoggedCommand(command, args, {
     const last = await Promise.race([exited, wait(cleanupTimeout)]);
     if (last === expired) child.unref();
     return {
-      status: last === expired ? null : last.status,
-      signal: last === expired ? null : last.signal,
-      error: Object.assign(new Error("command timed out"), { code: "ETIMEDOUT" }),
-      cleanup_confirmed: treeStopped && last !== expired,
+      status: null, signal: null, exit_observed: false, ...observed,
+      error: commandError(code),
+      cleanup_confirmed: treeStopped && last !== expired && !!observed,
     };
   } finally {
     clearTimeout(timer);
+    cancellation?.removeEventListener("abort", onLost);
   }
 }
 
-/** 命令输出直写文件；先保存退出记录，再拒绝失败，最后解析完整 JSON。 */
-export async function runLoggedJsonCommand(command, args, { stem, ...options }) {
+// The process that observes the actual child writes its native outcome, even if the caller has exited.
+export async function writeCommandReceipt(command, args, { stem, superviseChildren = false, ...options }) {
   const stdoutFd = openSync(`${stem}.stdout.log`, "wx");
   let stderrFd;
   let result;
@@ -104,26 +136,83 @@ export async function runLoggedJsonCommand(command, args, { stem, ...options }) 
     stderrFd = openSync(`${stem}.stderr.log`, "wx");
     result = await runLoggedCommand(command, args, {
       ...options,
-      stdio: ["ignore", stdoutFd, stderrFd],
+      superviseChildren,
+      stdio: superviseChildren ? ["ignore", stdoutFd, stderrFd, "ipc"] : ["ignore", stdoutFd, stderrFd],
     });
   } finally {
     closeSync(stdoutFd);
     if (stderrFd !== undefined) closeSync(stderrFd);
   }
-  writeFileSync(`${stem}.json`, JSON.stringify({
-    command, args, rc: result.status, signal: result.signal,
-    error: result.error?.code, cleanup_confirmed: result.cleanup_confirmed,
+  const pending = `${stem}.outcome.tmp`;
+  writeFileSync(pending, JSON.stringify({
+    command, args, rc: result.status, signal: result.signal, exit_observed: result.exit_observed,
+    exit_observed_at: result.exit_observed_at, error: result.error?.code, cleanup_confirmed: result.cleanup_confirmed,
   }, null, 2), { flag: "wx" });
-  if (result.error) throw result.error;
-  if (result.status !== 0 || result.signal) {
-    throw Object.assign(new Error(`command failed: rc=${result.status}, signal=${result.signal}`), {
-      code: "COMMAND_FAILED", status: result.status, signal: result.signal,
+  renameSync(pending, `${stem}.json`);
+}
+
+async function watchCommand(command, args, options) {
+  // The observer must outlive its IPC parent long enough to settle the actual command.
+  const child = fork(new URL("./io-command-watchdog.mjs", import.meta.url), [], {
+    execArgv: [], detached: true, stdio: "ignore", windowsHide: true,
+  });
+  const disconnect = () => { if (child.connected) child.disconnect(); };
+  const exited = new Promise((accept) => {
+    child.once("error", accept);
+    child.once("exit", () => accept());
+  });
+  try {
+    process.once("disconnect", disconnect);
+    if (!process.connected) disconnect();
+    else child.send({ command, args, options }, (error) => { if (error) disconnect(); });
+    const error = await exited;
+    if (error) throw error;
+  } finally {
+    process.removeListener("disconnect", disconnect);
+  }
+}
+
+/** Persist the command and deadline before launch. A missing native record leaves the exit unknown. */
+export async function runLoggedJsonCommand(command, args, { stem, timeout, superviseChildren = false,
+  useParentDeadline = false, ...options }) {
+  let deadline;
+  if (useParentDeadline) {
+    deadline = Number(process.env[COMMAND_DEADLINE_ENV]);
+    assert(process.connected && timeout === undefined && !superviseChildren && Number.isSafeInteger(deadline),
+      "a nested command requires an IPC supervisor and its deadline");
+  } else {
+    assert(Number.isSafeInteger(timeout) && timeout > 0, "a command requires a positive deadline");
+    deadline = Date.now() + timeout;
+  }
+  writeFileSync(`${stem}.started.json`, JSON.stringify({ command, args, deadline, state: "pending" }), { flag: "wx" });
+  const execution = { ...options, stem, deadline };
+  if (useParentDeadline) {
+    await watchCommand(command, args, execution);
+  } else {
+    if (superviseChildren) {
+      execution.env = { ...(options.env ?? process.env), [COMMAND_DEADLINE_ENV]: String(deadline) };
+    }
+    await writeCommandReceipt(command, args, { ...execution, superviseChildren });
+  }
+  let result;
+  try {
+    result = JSON.parse(readFileSync(`${stem}.json`, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") throw commandError("COMMAND_OUTCOME_UNKNOWN");
+    throw error;
+  }
+  if (result.error) {
+    throw Object.assign(commandError(result.error), { status: result.rc, signal: result.signal });
+  }
+  if (!result.exit_observed || result.rc !== 0 || result.signal) {
+    throw Object.assign(new Error(`command failed: rc=${result.rc}, signal=${result.signal}`), {
+      code: "COMMAND_FAILED", status: result.rc, signal: result.signal,
     });
   }
   const stdout = readFileSync(`${stem}.stdout.log`, "utf8").trim();
   const stderr = readFileSync(`${stem}.stderr.log`, "utf8");
   const json = JSON.parse(stdout);
-  return { status: result.status, stdout, stderr, json };
+  return { status: result.rc, stdout, stderr, json };
 }
 
 export async function bounded(promise) {
